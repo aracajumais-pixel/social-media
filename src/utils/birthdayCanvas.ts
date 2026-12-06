@@ -73,7 +73,8 @@ export function loadImageElement(src: string): Promise<HTMLImageElement> {
 export async function fileToOptimizedDataUrl(
   file: File,
   maxDimension: number = 1400,
-  preserveTransparency: boolean = false
+  preserveTransparency: boolean = false,
+  jpegQuality: number = 0.84
 ): Promise<{ dataUrl: string; width: number; height: number }> {
   const rawUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -99,12 +100,27 @@ export async function fileToOptimizedDataUrl(
   ctx.drawImage(img, 0, 0, targetW, targetH);
 
   const outputMime = preserveTransparency ? 'image/png' : 'image/jpeg';
-  const quality = preserveTransparency ? undefined : 0.9;
+  const quality = preserveTransparency ? undefined : jpegQuality;
   return {
     dataUrl: canvas.toDataURL(outputMime, quality),
     width: targetW,
     height: targetH,
   };
+}
+
+export function dataUrlToFile(dataUrl: string, originalFileName: string, preserveTransparency: boolean = false): File {
+  const parts = dataUrl.split(',');
+  const mimeMatch = parts[0]?.match(/data:([^;]+);base64/);
+  const mime = mimeMatch?.[1] || (preserveTransparency ? 'image/png' : 'image/jpeg');
+  const bstr = atob(parts[1] || '');
+  let n = bstr.length;
+  const u8arr = new Uint8Array(n);
+  while (n--) {
+    u8arr[n] = bstr.charCodeAt(n);
+  }
+  const baseName = (originalFileName || 'imagem').replace(/\.[^.]+$/, '');
+  const ext = mime.includes('png') ? 'png' : 'jpg';
+  return new File([u8arr], `${baseName}.${ext}`, { type: mime });
 }
 
 /**

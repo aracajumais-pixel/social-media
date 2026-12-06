@@ -40,12 +40,19 @@ import {
   fetchSocialMediasFromSupabase, syncTaskToSupabase, fetchTasksFromSupabase, deleteTaskFromSupabase,
   syncInspirationToSupabase, fetchInspirationsFromSupabase, deleteInspirationFromSupabase, fetchReceiptsFromSupabase,
   resolveAuthenticatedAppRole, fetchPublicPostByTokenFromSupabase, submitPublicApprovalActionToSupabase,
-  fetchPublicMuralByClientFromSupabase, submitPublicMuralTaskToSupabase
+  fetchPublicMuralByClientFromSupabase, submitPublicMuralTaskToSupabase,
+  fetchBirthdaysFromSupabase,
+  syncBirthdayBackgroundToSupabase, deleteBirthdayBackgroundFromSupabase,
+  syncBirthdayGroupToSupabase, deleteBirthdayGroupFromSupabase,
+  syncBirthdayMessageToSupabase, deleteBirthdayMessageFromSupabase,
+  syncBirthdayPersonToSupabase, deleteBirthdayPersonFromSupabase,
+  syncBirthdayAuditLogToSupabase
 } from './lib/supabase';
 import {
   fetchSharedServerState, saveSharedServerStatePatch, logoutLocalServerAccount,
   fetchLocalPublicPost, submitLocalPublicPostAction, fetchLocalPublicMural
 } from './lib/serverSync';
+import { readIndexedDbArray, writeIndexedDbArray, clearIndexedDbKeys } from './utils/localMediaStore';
 import { LoginGate, AuthenticatedSessionUser } from './components/LoginGate';
 import { openWhatsAppDirect } from './utils/whatsappHelper';
 import { getClientSocialMediaIds, isClientLinkedToSocialMedia, getClientAssignedSocialMedias } from './utils/clientLinks';
@@ -122,12 +129,21 @@ const WORKSPACE_LOCAL_STORAGE_KEYS = [
   'social_saas_active_sm_id'
 ];
 
+const BIRTHDAY_IDB_KEYS = [
+  'social_saas_bday_backgrounds',
+  'social_saas_bday_groups',
+  'social_saas_bday_messages',
+  'social_saas_bday_people',
+  'social_saas_bday_audit'
+];
+
 function clearWorkspaceLocalStorage() {
   try {
     WORKSPACE_LOCAL_STORAGE_KEYS.forEach((k) => localStorage.removeItem(k));
   } catch {
     // ignore
   }
+  void clearIndexedDbKeys(BIRTHDAY_IDB_KEYS);
 }
 
 export default function App() {
@@ -175,6 +191,11 @@ export default function App() {
   const isRemoteHydratedRef = React.useRef(false);
   const [isRemoteHydrated, setIsRemoteHydrated] = useState(false);
   const autoCreatedSmForUserRef = React.useRef<string | null>(null);
+  const lastLocalBirthdayMutationRef = React.useRef<number>(0);
+  const lastFocusReloadRef = React.useRef<number>(0);
+  const hasLoadedClientLinkOnceRef = React.useRef<boolean>(false);
+  const authUserRef = React.useRef<AuthenticatedSessionUser | null>(authUser);
+  authUserRef.current = authUser;
   const [tasksTableMissingInSupabase, setTasksTableMissingInSupabase] = useState(false);
   const [isManualSyncing, setIsManualSyncing] = useState(false);
 
@@ -200,11 +221,33 @@ export default function App() {
         setSaasProofs(readArr<SaaSPaymentProof>('social_saas_saas_proofs'));
       }
       setTasks(readArr<ClientTask>('social_saas_tasks'));
-      setBirthdayBackgrounds(readArr<BirthdayBackground>('social_saas_bday_backgrounds'));
-      setBirthdayGroups(readArr<BirthdayGroup>('social_saas_bday_groups'));
-      setBirthdayMessages(readArr<BirthdayMessage>('social_saas_bday_messages'));
-      setBirthdayPeople(readArr<BirthdayPerson>('social_saas_bday_people'));
-      setBirthdayAuditLogs(readArr<BirthdayAuditLog>('social_saas_bday_audit'));
+      const lsBg = readArr<BirthdayBackground>('social_saas_bday_backgrounds');
+      const lsGrp = readArr<BirthdayGroup>('social_saas_bday_groups');
+      const lsMsg = readArr<BirthdayMessage>('social_saas_bday_messages');
+      const lsPpl = readArr<BirthdayPerson>('social_saas_bday_people');
+      const lsAudit = readArr<BirthdayAuditLog>('social_saas_bday_audit');
+      if (lsBg.length > 0) setBirthdayBackgrounds(lsBg);
+      if (lsGrp.length > 0) setBirthdayGroups(lsGrp);
+      if (lsMsg.length > 0) setBirthdayMessages(lsMsg);
+      if (lsPpl.length > 0) setBirthdayPeople(lsPpl);
+      if (lsAudit.length > 0) setBirthdayAuditLogs(lsAudit);
+
+      // Também hidrata do IndexedDB (suporta fotos em alta resolução além do limite de 5MB do localStorage)
+      Promise.all([
+        readIndexedDbArray<BirthdayBackground>('social_saas_bday_backgrounds'),
+        readIndexedDbArray<BirthdayGroup>('social_saas_bday_groups'),
+        readIndexedDbArray<BirthdayMessage>('social_saas_bday_messages'),
+        readIndexedDbArray<BirthdayPerson>('social_saas_bday_people'),
+        readIndexedDbArray<BirthdayAuditLog>('social_saas_bday_audit')
+      ]).then(([idbBg, idbGrp, idbMsg, idbPpl, idbAudit]) => {
+        if (isRemoteHydratedRef.current) return;
+        if (idbBg && idbBg.length > 0) setBirthdayBackgrounds(idbBg);
+        if (idbGrp && idbGrp.length > 0) setBirthdayGroups(idbGrp);
+        if (idbMsg && idbMsg.length > 0) setBirthdayMessages(idbMsg);
+        if (idbPpl && idbPpl.length > 0) setBirthdayPeople(idbPpl);
+        if (idbAudit && idbAudit.length > 0) setBirthdayAuditLogs(idbAudit);
+      }).catch(() => {});
+
       const savedFee = localStorage.getItem('social_saas_fee_per_post');
       if (savedFee) setFeePerPost(Number(savedFee) || 0.50);
       const savedCid = localStorage.getItem('social_saas_selected_client_id');
@@ -265,7 +308,7 @@ export default function App() {
       }
     })();
 
-    const { data: sub } = sb.auth.onAuthStateChange((event) => {
+    const { data: sub } = sb.auth.onAuthStateChange(async (event, session) => {
       if (event === 'SIGNED_OUT') {
         isRemoteHydratedRef.current = false;
         setIsRemoteHydrated(false);
@@ -283,6 +326,34 @@ export default function App() {
         setBirthdayMessages([]);
         setBirthdayPeople([]);
         setBirthdayAuditLogs([]);
+      } else if (event === 'SIGNED_IN' && session?.user && mounted) {
+        const sessionUser = session.user;
+        // Ignora eventos SIGNED_IN repetidos de refresh/focus quando o mesmo usuário já está logado
+        if (authUserRef.current?.id === sessionUser.id) {
+          return;
+        }
+        try {
+          const resolved = await resolveAuthenticatedAppRole({
+            id: sessionUser.id,
+            email: sessionUser.email,
+            user_metadata: sessionUser.user_metadata
+          });
+          if (!mounted) return;
+          setAuthUser((prev) => {
+            if (prev?.id === sessionUser.id) return prev;
+            return {
+              id: sessionUser.id,
+              email: sessionUser.email || '',
+              name: resolved.fullName,
+              role: resolved.role,
+              provider: 'supabase'
+            };
+          });
+          setCurrentUserRole(resolved.role);
+          hydrateFromLocalCacheIfAny(resolved.role);
+        } catch {
+          // ignore
+        }
       }
     });
 
@@ -341,7 +412,9 @@ export default function App() {
 
     // Caso 1: Link público de cliente (/p/:token ou /mural/:clientId) — busca estritamente delimitada ao item/cliente do link
     if (isClientLinkAccess) {
-      setIsClientLinkLoading(true);
+      if (!hasLoadedClientLinkOnceRef.current) {
+        setIsClientLinkLoading(true);
+      }
       try {
         const sbReady = hasSupabaseCredentials();
         if (initialClientLink.urlToken) {
@@ -385,10 +458,28 @@ export default function App() {
               setActiveSocialMediaId(muralRes.socialMedia.id);
             }
           }
+
+          if (Date.now() - lastLocalBirthdayMutationRef.current >= 10000) {
+            const [idbBg, idbGrp, idbMsg, idbPpl, idbAudit] = await Promise.all([
+              readIndexedDbArray<BirthdayBackground>('social_saas_bday_backgrounds'),
+              readIndexedDbArray<BirthdayGroup>('social_saas_bday_groups'),
+              readIndexedDbArray<BirthdayMessage>('social_saas_bday_messages'),
+              readIndexedDbArray<BirthdayPerson>('social_saas_bday_people'),
+              readIndexedDbArray<BirthdayAuditLog>('social_saas_bday_audit')
+            ]);
+            if (idbBg && idbBg.length > 0) setBirthdayBackgrounds(idbBg);
+            if (idbGrp && idbGrp.length > 0) setBirthdayGroups(idbGrp);
+            if (idbMsg && idbMsg.length > 0) setBirthdayMessages(idbMsg);
+            if (idbPpl && idbPpl.length > 0) setBirthdayPeople(idbPpl);
+            if (idbAudit && idbAudit.length > 0) setBirthdayAuditLogs(idbAudit);
+          }
         }
       } catch (err) {
         console.warn('Erro ao carregar link público delimitado:', err);
       } finally {
+        hasLoadedClientLinkOnceRef.current = true;
+        isRemoteHydratedRef.current = true;
+        setIsRemoteHydrated(true);
         setIsClientLinkLoading(false);
       }
       return;
@@ -406,7 +497,13 @@ export default function App() {
         fetchedTasksRes,
         fetchedApprovals,
         fetchedInspirations,
-        fetchedReceipts
+        fetchedReceipts,
+        fetchedBirthdays,
+        idbBdayBg,
+        idbBdayGrp,
+        idbBdayMsg,
+        idbBdayPpl,
+        idbBdayAudit
       ] = await Promise.all([
         fetchSharedServerState(serverAuthToken),
         sbReady ? fetchClientsFromSupabase() : Promise.resolve(null),
@@ -415,7 +512,15 @@ export default function App() {
         sbReady ? fetchTasksFromSupabase() : Promise.resolve({ tasks: null, missingTable: false }),
         sbReady ? fetchApprovalRecordsFromSupabase() : Promise.resolve(null),
         sbReady ? fetchInspirationsFromSupabase() : Promise.resolve(null),
-        sbReady ? fetchReceiptsFromSupabase() : Promise.resolve(null)
+        sbReady ? fetchReceiptsFromSupabase() : Promise.resolve(null),
+        sbReady
+          ? fetchBirthdaysFromSupabase()
+          : Promise.resolve({ backgrounds: null, groups: null, messages: null, people: null, auditLogs: null }),
+        readIndexedDbArray<BirthdayBackground>('social_saas_bday_backgrounds'),
+        readIndexedDbArray<BirthdayGroup>('social_saas_bday_groups'),
+        readIndexedDbArray<BirthdayMessage>('social_saas_bday_messages'),
+        readIndexedDbArray<BirthdayPerson>('social_saas_bday_people'),
+        readIndexedDbArray<BirthdayAuditLog>('social_saas_bday_audit')
       ]);
 
       if (fetchedTasksRes?.missingTable) {
@@ -444,9 +549,9 @@ export default function App() {
           };
         });
         setClients(mergedClients);
-      } else if (serverState?.clients) {
+      } else if (serverState?.clients && serverState.clients.length > 0) {
         setClients(serverState.clients);
-      } else if (fetchedClients !== null) {
+      } else if (fetchedClients !== null && fetchedClients.length > 0) {
         setClients(fetchedClients);
       }
 
@@ -469,9 +574,9 @@ export default function App() {
         const existingSmIds = new Set(mergedSms.map(sm => sm.id));
         const extraServerSms = (serverState?.socialMedias || []).filter(ssm => !existingSmIds.has(ssm.id));
         setSocialMedias([...mergedSms, ...extraServerSms]);
-      } else if (serverState?.socialMedias) {
+      } else if (serverState?.socialMedias && serverState.socialMedias.length > 0) {
         setSocialMedias(serverState.socialMedias);
-      } else if (fetchedSocialMedias !== null) {
+      } else if (fetchedSocialMedias !== null && fetchedSocialMedias.length > 0) {
         setSocialMedias(fetchedSocialMedias);
       }
 
@@ -515,20 +620,56 @@ export default function App() {
         setReceipts(serverState.receipts);
       }
 
-      if (serverState?.birthdayBackgrounds && serverState.birthdayBackgrounds.length > 0) {
-        setBirthdayBackgrounds(serverState.birthdayBackgrounds);
-      }
-      if (serverState?.birthdayGroups && serverState.birthdayGroups.length > 0) {
-        setBirthdayGroups(serverState.birthdayGroups);
-      }
-      if (serverState?.birthdayMessages && serverState.birthdayMessages.length > 0) {
-        setBirthdayMessages(serverState.birthdayMessages);
-      }
-      if (serverState?.birthdayPeople && serverState.birthdayPeople.length > 0) {
-        setBirthdayPeople(serverState.birthdayPeople);
-      }
-      if (serverState?.birthdayAuditLogs && serverState.birthdayAuditLogs.length > 0) {
-        setBirthdayAuditLogs(serverState.birthdayAuditLogs);
+      // Evita sobrescrever fotos recém-enviadas durante um refetch disparado ao fechar o seletor de arquivos (window focus)
+      const isRecentBirthdayEdit =
+        isRemoteHydratedRef.current && Date.now() - lastLocalBirthdayMutationRef.current < 8000;
+
+      if (!isRecentBirthdayEdit) {
+        const pickBirthdayList = <T,>(
+          sbArr: T[] | null | undefined,
+          srvArr: T[] | undefined,
+          idbArr: T[] | null | undefined
+        ): T[] | null => {
+          if (sbArr && sbArr.length > 0) return sbArr;
+          if (srvArr && srvArr.length > 0) return srvArr;
+          if (idbArr && idbArr.length > 0) return idbArr;
+          return null;
+        };
+
+        const resolvedBg = pickBirthdayList(
+          fetchedBirthdays?.backgrounds,
+          serverState?.birthdayBackgrounds,
+          idbBdayBg
+        );
+        if (resolvedBg) setBirthdayBackgrounds(resolvedBg);
+
+        const resolvedGrp = pickBirthdayList(
+          fetchedBirthdays?.groups,
+          serverState?.birthdayGroups,
+          idbBdayGrp
+        );
+        if (resolvedGrp) setBirthdayGroups(resolvedGrp);
+
+        const resolvedMsg = pickBirthdayList(
+          fetchedBirthdays?.messages,
+          serverState?.birthdayMessages,
+          idbBdayMsg
+        );
+        if (resolvedMsg) setBirthdayMessages(resolvedMsg);
+
+        const resolvedPpl = pickBirthdayList(
+          fetchedBirthdays?.people,
+          serverState?.birthdayPeople,
+          idbBdayPpl
+        );
+        if (resolvedPpl) setBirthdayPeople(resolvedPpl);
+
+        const resolvedAudit = pickBirthdayList(
+          fetchedBirthdays?.auditLogs,
+          serverState?.birthdayAuditLogs,
+          idbBdayAudit
+        );
+        if (resolvedAudit) setBirthdayAuditLogs(resolvedAudit);
       }
     } catch (err) {
       console.warn('Erro ao carregar dados remotos na inicialização:', err);
@@ -541,11 +682,16 @@ export default function App() {
 
   React.useEffect(() => {
     if (!isClientLinkAccess && !authUser) return;
+    lastFocusReloadRef.current = Date.now();
     loadRemoteData();
     const handleFocus = () => {
-      if (document.visibilityState === 'visible') {
-        loadRemoteData();
-      }
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      // Evita refetch imediato ao fechar seletor de arquivos (upload de foto) ou em sequência rápida
+      if (now - lastLocalBirthdayMutationRef.current < 15000) return;
+      if (now - lastFocusReloadRef.current < 15000) return;
+      lastFocusReloadRef.current = now;
+      loadRemoteData();
     };
     window.addEventListener('focus', handleFocus);
     return () => window.removeEventListener('focus', handleFocus);
@@ -640,34 +786,39 @@ export default function App() {
   }, [approvalRecords, authUser, serverAuthToken]);
 
   React.useEffect(() => {
-    if (!authUser || !isRemoteHydratedRef.current) return;
+    if ((!authUser && !isClientLinkAccess) || !isRemoteHydratedRef.current) return;
+    void writeIndexedDbArray('social_saas_bday_backgrounds', birthdayBackgrounds);
     try { localStorage.setItem('social_saas_bday_backgrounds', JSON.stringify(birthdayBackgrounds)); } catch {}
-    saveSharedServerStatePatch({ birthdayBackgrounds }, serverAuthToken);
-  }, [birthdayBackgrounds, authUser, serverAuthToken]);
+    if (authUser) saveSharedServerStatePatch({ birthdayBackgrounds }, serverAuthToken);
+  }, [birthdayBackgrounds, authUser, isClientLinkAccess, serverAuthToken]);
 
   React.useEffect(() => {
-    if (!authUser || !isRemoteHydratedRef.current) return;
+    if ((!authUser && !isClientLinkAccess) || !isRemoteHydratedRef.current) return;
+    void writeIndexedDbArray('social_saas_bday_groups', birthdayGroups);
     try { localStorage.setItem('social_saas_bday_groups', JSON.stringify(birthdayGroups)); } catch {}
-    saveSharedServerStatePatch({ birthdayGroups }, serverAuthToken);
-  }, [birthdayGroups, authUser, serverAuthToken]);
+    if (authUser) saveSharedServerStatePatch({ birthdayGroups }, serverAuthToken);
+  }, [birthdayGroups, authUser, isClientLinkAccess, serverAuthToken]);
 
   React.useEffect(() => {
-    if (!authUser || !isRemoteHydratedRef.current) return;
+    if ((!authUser && !isClientLinkAccess) || !isRemoteHydratedRef.current) return;
+    void writeIndexedDbArray('social_saas_bday_messages', birthdayMessages);
     try { localStorage.setItem('social_saas_bday_messages', JSON.stringify(birthdayMessages)); } catch {}
-    saveSharedServerStatePatch({ birthdayMessages }, serverAuthToken);
-  }, [birthdayMessages, authUser, serverAuthToken]);
+    if (authUser) saveSharedServerStatePatch({ birthdayMessages }, serverAuthToken);
+  }, [birthdayMessages, authUser, isClientLinkAccess, serverAuthToken]);
 
   React.useEffect(() => {
-    if (!authUser || !isRemoteHydratedRef.current) return;
+    if ((!authUser && !isClientLinkAccess) || !isRemoteHydratedRef.current) return;
+    void writeIndexedDbArray('social_saas_bday_people', birthdayPeople);
     try { localStorage.setItem('social_saas_bday_people', JSON.stringify(birthdayPeople)); } catch {}
-    saveSharedServerStatePatch({ birthdayPeople }, serverAuthToken);
-  }, [birthdayPeople, authUser, serverAuthToken]);
+    if (authUser) saveSharedServerStatePatch({ birthdayPeople }, serverAuthToken);
+  }, [birthdayPeople, authUser, isClientLinkAccess, serverAuthToken]);
 
   React.useEffect(() => {
-    if (!authUser || !isRemoteHydratedRef.current) return;
+    if ((!authUser && !isClientLinkAccess) || !isRemoteHydratedRef.current) return;
+    void writeIndexedDbArray('social_saas_bday_audit', birthdayAuditLogs);
     try { localStorage.setItem('social_saas_bday_audit', JSON.stringify(birthdayAuditLogs)); } catch {}
-    saveSharedServerStatePatch({ birthdayAuditLogs }, serverAuthToken);
-  }, [birthdayAuditLogs, authUser, serverAuthToken]);
+    if (authUser) saveSharedServerStatePatch({ birthdayAuditLogs }, serverAuthToken);
+  }, [birthdayAuditLogs, authUser, isClientLinkAccess, serverAuthToken]);
 
   React.useEffect(() => {
     try { sessionStorage.setItem('social_saas_bday_client_sessions', JSON.stringify(birthdayClientSessions)); } catch {}
@@ -929,39 +1080,38 @@ export default function App() {
 
   // Inicializa modelo de exemplo, grupos padrão (Adultos, Adolescentes, Crianças) e mensagens base por cliente válido
   React.useEffect(() => {
-    if (!hasValidSelectedClient || !scopedClientId || scopedClientId === 'novo-cliente') return;
+    if (!isRemoteHydrated || !hasValidSelectedClient || !scopedClientId || scopedClientId === 'novo-cliente') return;
     const hasBg = birthdayBackgrounds.some(b => b.clientProjectId === scopedClientId);
     const hasGrp = birthdayGroups.some(g => g.clientProjectId === scopedClientId);
     const hasMsg = birthdayMessages.some(m => m.clientProjectId === scopedClientId);
 
+    const sbReady = hasSupabaseCredentials();
     let defaultBgId = birthdayBackgrounds.find(b => b.clientProjectId === scopedClientId)?.id;
     if (!hasBg) {
       defaultBgId = `bg-init-${scopedClientId}`;
       const cutout = { x: 22, y: 11, width: 56, height: 48 };
       const sampleUrl = typeof document !== 'undefined' ? createSampleTransparentFrameDataUrl() : '';
       if (sampleUrl) {
-        setBirthdayBackgrounds(prev => [
-          ...prev,
-          {
-            id: defaultBgId!,
-            clientProjectId: scopedClientId,
-            name: 'Moldura Modelo Padrão',
-            imageUrl: sampleUrl,
-            width: 900,
-            height: 900,
-            cutoutRect: cutout,
-            defaultElements: getDefaultElementSet(cutout),
-            aiAnalysisNotes: 'Moldura inicial transparente pronta para envio de fotos.',
-            createdAt: new Date().toISOString(),
-            createdByName: 'Sistema'
-          }
-        ]);
+        const newBg: BirthdayBackground = {
+          id: defaultBgId,
+          clientProjectId: scopedClientId,
+          name: 'Moldura Modelo Padrão',
+          imageUrl: sampleUrl,
+          width: 900,
+          height: 900,
+          cutoutRect: cutout,
+          defaultElements: getDefaultElementSet(cutout),
+          aiAnalysisNotes: 'Moldura inicial transparente pronta para envio de fotos.',
+          createdAt: new Date().toISOString(),
+          createdByName: 'Sistema'
+        };
+        setBirthdayBackgrounds(prev => (prev.some(b => b.id === newBg.id) ? prev : [...prev, newBg]));
+        if (sbReady) void syncBirthdayBackgroundToSupabase(newBg);
       }
     }
 
     if (!hasMsg) {
-      setBirthdayMessages(prev => [
-        ...prev,
+      const seedMessages: BirthdayMessage[] = [
         {
           id: `msg-init-1-${scopedClientId}`,
           clientProjectId: scopedClientId,
@@ -976,18 +1126,33 @@ export default function App() {
           text: 'Celebramos hoje o dom da sua vida! Desejamos um novo ciclo repleto de realizações e felicidade.',
           createdAt: new Date().toISOString()
         }
-      ]);
+      ];
+      setBirthdayMessages(prev => {
+        const existingIds = new Set(prev.map(m => m.id));
+        const toAdd = seedMessages.filter(m => !existingIds.has(m.id));
+        return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+      });
+      if (sbReady) {
+        seedMessages.forEach(m => { void syncBirthdayMessageToSupabase(m); });
+      }
     }
 
     if (!hasGrp && defaultBgId) {
-      setBirthdayGroups(prev => [
-        ...prev,
-        { id: `grp-adultos-${scopedClientId}`, clientProjectId: scopedClientId, name: 'Adultos', backgroundId: defaultBgId!, createdAt: new Date().toISOString() },
-        { id: `grp-adolescentes-${scopedClientId}`, clientProjectId: scopedClientId, name: 'Adolescentes', backgroundId: defaultBgId!, createdAt: new Date().toISOString() },
-        { id: `grp-criancas-${scopedClientId}`, clientProjectId: scopedClientId, name: 'Crianças', backgroundId: defaultBgId!, createdAt: new Date().toISOString() }
-      ]);
+      const seedGroups: BirthdayGroup[] = [
+        { id: `grp-adultos-${scopedClientId}`, clientProjectId: scopedClientId, name: 'Adultos', backgroundId: defaultBgId, createdAt: new Date().toISOString() },
+        { id: `grp-adolescentes-${scopedClientId}`, clientProjectId: scopedClientId, name: 'Adolescentes', backgroundId: defaultBgId, createdAt: new Date().toISOString() },
+        { id: `grp-criancas-${scopedClientId}`, clientProjectId: scopedClientId, name: 'Crianças', backgroundId: defaultBgId, createdAt: new Date().toISOString() }
+      ];
+      setBirthdayGroups(prev => {
+        const existingIds = new Set(prev.map(g => g.id));
+        const toAdd = seedGroups.filter(g => !existingIds.has(g.id));
+        return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+      });
+      if (sbReady) {
+        seedGroups.forEach(g => { void syncBirthdayGroupToSupabase(g); });
+      }
     }
-  }, [hasValidSelectedClient, scopedClientId, birthdayBackgrounds, birthdayGroups, birthdayMessages]);
+  }, [isRemoteHydrated, hasValidSelectedClient, scopedClientId, birthdayBackgrounds, birthdayGroups, birthdayMessages]);
 
   // Filtered Posts for Active Client:
   // O cliente só vai enxergar os rascunhos do social media vinculado ao seu atendimento.
@@ -2211,6 +2376,9 @@ export default function App() {
               people={clientBdayPeople}
               auditLogs={clientBdayAuditLogs}
               clientSession={birthdayClientSessions[selectedClient.id] || null}
+              onBirthdayActivity={() => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+              }}
               onClientLogin={(session) =>
                 setBirthdayClientSessions(prev => ({ ...prev, [selectedClient.id]: session }))
               }
@@ -2221,45 +2389,77 @@ export default function App() {
                   return copy;
                 })
               }
-              onSaveBackground={(bg) => setBirthdayBackgrounds(prev => [bg, ...prev])}
-              onUpdateBackground={(bg) =>
-                setBirthdayBackgrounds(prev => prev.map(item => (item.id === bg.id ? bg : item)))
-              }
-              onDeleteBackground={(bgId) =>
-                setBirthdayBackgrounds(prev => prev.filter(item => item.id !== bgId))
-              }
-              onSaveGroup={(grp) => setBirthdayGroups(prev => [...prev, grp])}
-              onUpdateGroup={(grp) =>
-                setBirthdayGroups(prev => prev.map(item => (item.id === grp.id ? grp : item)))
-              }
-              onDeleteGroup={(grpId) =>
-                setBirthdayGroups(prev => prev.filter(item => item.id !== grpId))
-              }
-              onSaveMessage={(msg) => setBirthdayMessages(prev => [...prev, msg])}
-              onUpdateMessage={(msg) =>
-                setBirthdayMessages(prev => prev.map(item => (item.id === msg.id ? msg : item)))
-              }
-              onDeleteMessage={(msgId) =>
-                setBirthdayMessages(prev => prev.filter(item => item.id !== msgId))
-              }
-              onSavePerson={(person) => setBirthdayPeople(prev => [person, ...prev])}
-              onUpdatePerson={(person) =>
-                setBirthdayPeople(prev => prev.map(item => (item.id === person.id ? person : item)))
-              }
-              onDeletePerson={(personId) =>
-                setBirthdayPeople(prev => prev.filter(item => item.id !== personId))
-              }
-              onRecordAudit={(entry) =>
-                setBirthdayAuditLogs(prev => [
-                  {
-                    ...entry,
-                    id: `audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                    clientProjectId: selectedClient.id,
-                    timestamp: new Date().toISOString()
-                  },
-                  ...prev
-                ])
-              }
+              onSaveBackground={(bg) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayBackgrounds(prev => [bg, ...prev]);
+                if (hasSupabaseCredentials()) void syncBirthdayBackgroundToSupabase(bg);
+              }}
+              onUpdateBackground={(bg) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayBackgrounds(prev => prev.map(item => (item.id === bg.id ? bg : item)));
+                if (hasSupabaseCredentials()) void syncBirthdayBackgroundToSupabase(bg);
+              }}
+              onDeleteBackground={(bgId) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayBackgrounds(prev => prev.filter(item => item.id !== bgId));
+                if (hasSupabaseCredentials()) void deleteBirthdayBackgroundFromSupabase(bgId);
+              }}
+              onSaveGroup={(grp) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayGroups(prev => [...prev, grp]);
+                if (hasSupabaseCredentials()) void syncBirthdayGroupToSupabase(grp);
+              }}
+              onUpdateGroup={(grp) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayGroups(prev => prev.map(item => (item.id === grp.id ? grp : item)));
+                if (hasSupabaseCredentials()) void syncBirthdayGroupToSupabase(grp);
+              }}
+              onDeleteGroup={(grpId) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayGroups(prev => prev.filter(item => item.id !== grpId));
+                if (hasSupabaseCredentials()) void deleteBirthdayGroupFromSupabase(grpId);
+              }}
+              onSaveMessage={(msg) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayMessages(prev => [...prev, msg]);
+                if (hasSupabaseCredentials()) void syncBirthdayMessageToSupabase(msg);
+              }}
+              onUpdateMessage={(msg) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayMessages(prev => prev.map(item => (item.id === msg.id ? msg : item)));
+                if (hasSupabaseCredentials()) void syncBirthdayMessageToSupabase(msg);
+              }}
+              onDeleteMessage={(msgId) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayMessages(prev => prev.filter(item => item.id !== msgId));
+                if (hasSupabaseCredentials()) void deleteBirthdayMessageFromSupabase(msgId);
+              }}
+              onSavePerson={(person) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayPeople(prev => [person, ...prev]);
+                if (hasSupabaseCredentials()) void syncBirthdayPersonToSupabase(person);
+              }}
+              onUpdatePerson={(person) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayPeople(prev => prev.map(item => (item.id === person.id ? person : item)));
+                if (hasSupabaseCredentials()) void syncBirthdayPersonToSupabase(person);
+              }}
+              onDeletePerson={(personId) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayPeople(prev => prev.filter(item => item.id !== personId));
+                if (hasSupabaseCredentials()) void deleteBirthdayPersonFromSupabase(personId);
+              }}
+              onRecordAudit={(entry) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                const fullEntry: BirthdayAuditLog = {
+                  ...entry,
+                  id: `audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  clientProjectId: selectedClient.id,
+                  timestamp: new Date().toISOString()
+                };
+                setBirthdayAuditLogs(prev => [fullEntry, ...prev]);
+                if (hasSupabaseCredentials()) void syncBirthdayAuditLogToSupabase(fullEntry);
+              }}
               onSendArtToMural={(postData) => {
                 handleCreatePost(postData);
                 setActiveTab('posts');

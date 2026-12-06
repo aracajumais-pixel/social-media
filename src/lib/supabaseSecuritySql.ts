@@ -226,6 +226,68 @@ CREATE TABLE IF NOT EXISTS public.receipts (
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 8B. TABELAS DO MÓDULO ANIVERSARIANTES (MOLDURAS, GRUPOS, MENSAGENS, PESSOAS/FOTOS, AUDITORIA)
+CREATE TABLE IF NOT EXISTS public.birthday_backgrounds (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  image_url TEXT NOT NULL,
+  width INTEGER DEFAULT 1080,
+  height INTEGER DEFAULT 1080,
+  cutout_rect JSONB DEFAULT '{"x":20,"y":14,"width":60,"height":50}'::jsonb,
+  default_elements JSONB DEFAULT '{}'::jsonb,
+  ai_analysis_notes TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  created_by_name TEXT
+);
+
+CREATE TABLE IF NOT EXISTS public.birthday_groups (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  background_id TEXT NOT NULL,
+  default_message_id TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.birthday_messages (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.birthday_people (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  birth_day INTEGER NOT NULL DEFAULT 1,
+  birth_month INTEGER NOT NULL DEFAULT 1,
+  group_id TEXT NOT NULL,
+  message_id TEXT,
+  photo_url TEXT DEFAULT '',
+  photo_transform JSONB DEFAULT '{"scale":1.1,"offsetX":0,"offsetY":0}'::jsonb,
+  element_overrides JSONB,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  created_by_name TEXT,
+  created_by_role TEXT
+);
+
+CREATE TABLE IF NOT EXISTS public.birthday_audit_logs (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  timestamp TIMESTAMPTZ DEFAULT NOW(),
+  actor_name TEXT NOT NULL,
+  actor_email TEXT,
+  actor_role TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_label TEXT NOT NULL,
+  details TEXT
+);
+
 -- ============================================================================
 -- 9. FUNÇÕES AUXILIARES DE SEGURANÇA E TRIGGER DE PERFIL
 -- ============================================================================
@@ -406,6 +468,11 @@ ALTER TABLE public.approval_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.client_tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.inspirations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_backgrounds ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_people ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_audit_logs ENABLE ROW LEVEL SECURITY;
 
 -- Remove políticas permissivas antigas ("USING (true)")
 DROP POLICY IF EXISTS "Permitir acesso total clientes" ON public.clients;
@@ -527,6 +594,68 @@ CREATE POLICY "Comments audit acesso por vinculo" ON public.post_comments_audit
   FOR ALL TO authenticated
   USING (public.is_my_client(client_id))
   WITH CHECK (public.is_my_client(client_id));
+
+-- Políticas: ANIVERSARIANTES (Molduras, Grupos, Mensagens, Pessoas/Fotos e Auditoria)
+DROP POLICY IF EXISTS "Birthday backgrounds acesso por vinculo" ON public.birthday_backgrounds;
+CREATE POLICY "Birthday backgrounds acesso por vinculo" ON public.birthday_backgrounds
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+DROP POLICY IF EXISTS "Birthday groups acesso por vinculo" ON public.birthday_groups;
+CREATE POLICY "Birthday groups acesso por vinculo" ON public.birthday_groups
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+DROP POLICY IF EXISTS "Birthday messages acesso por vinculo" ON public.birthday_messages;
+CREATE POLICY "Birthday messages acesso por vinculo" ON public.birthday_messages
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+DROP POLICY IF EXISTS "Birthday people acesso por vinculo" ON public.birthday_people;
+CREATE POLICY "Birthday people acesso por vinculo" ON public.birthday_people
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+DROP POLICY IF EXISTS "Birthday audit acesso por vinculo" ON public.birthday_audit_logs;
+CREATE POLICY "Birthday audit acesso por vinculo" ON public.birthday_audit_logs
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+-- Bucket público 'media' no Supabase Storage para armazenar fotos de aniversariantes, molduras PNG e posts
+DO $$
+BEGIN
+  INSERT INTO storage.buckets (id, name, public)
+  VALUES ('media', 'media', true)
+  ON CONFLICT (id) DO UPDATE SET public = true;
+
+  DROP POLICY IF EXISTS "Media bucket public read" ON storage.objects;
+  CREATE POLICY "Media bucket public read" ON storage.objects
+    FOR SELECT
+    USING (bucket_id = 'media');
+
+  DROP POLICY IF EXISTS "Media bucket authenticated upload" ON storage.objects;
+  CREATE POLICY "Media bucket authenticated upload" ON storage.objects
+    FOR INSERT TO authenticated
+    WITH CHECK (bucket_id = 'media');
+
+  DROP POLICY IF EXISTS "Media bucket authenticated update" ON storage.objects;
+  CREATE POLICY "Media bucket authenticated update" ON storage.objects
+    FOR UPDATE TO authenticated
+    USING (bucket_id = 'media')
+    WITH CHECK (bucket_id = 'media');
+
+  DROP POLICY IF EXISTS "Media bucket authenticated delete" ON storage.objects;
+  CREATE POLICY "Media bucket authenticated delete" ON storage.objects
+    FOR DELETE TO authenticated
+    USING (bucket_id = 'media');
+EXCEPTION WHEN OTHERS THEN
+  RAISE NOTICE 'Aviso ao configurar bucket media: %', SQLERRM;
+END $$;
 
 -- Políticas: RECIBOS E APROVAÇÕES FINANCEIRAS (Somente Gestor e Social Media vinculado)
 DROP POLICY IF EXISTS "Receipts acesso gestor ou sm" ON public.receipts;

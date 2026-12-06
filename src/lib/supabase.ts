@@ -1,7 +1,8 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
   ClientProject, PostItem, UserRole, SupabaseUserRole, UserProfile,
-  BillingReceipt, ApprovalRecord, ClientTask, TaskStatus, SocialMediaUser, InspirationFile
+  BillingReceipt, ApprovalRecord, ClientTask, TaskStatus, SocialMediaUser, InspirationFile,
+  BirthdayBackground, BirthdayGroup, BirthdayMessage, BirthdayPerson, BirthdayAuditLog
 } from '../types';
 
 const env = (import.meta as unknown as { env?: Record<string, string> }).env || {};
@@ -692,6 +693,7 @@ export async function registerUser({ email, password, fullName, role }: SignUpPa
     email,
     password,
     options: {
+      emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
       data: {
         full_name: fullName,
         role: dbRole
@@ -1634,5 +1636,269 @@ export async function submitPublicMuralTaskToSupabase(params: {
   }
   return { ok: false, handledByRpc: false };
 }
+
+// ============================================================================
+// MÓDULO ANIVERSARIANTES - SINCRONIZAÇÃO SUPABASE
+// ============================================================================
+
+export async function syncBirthdayBackgroundToSupabase(bg: BirthdayBackground): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !bg.id) return false;
+  try {
+    const { error } = await clientDb.from('birthday_backgrounds').upsert([{
+      id: bg.id,
+      client_project_id: bg.clientProjectId,
+      name: bg.name,
+      image_url: bg.imageUrl,
+      width: bg.width || 1080,
+      height: bg.height || 1080,
+      cutout_rect: bg.cutoutRect,
+      default_elements: bg.defaultElements,
+      ai_analysis_notes: bg.aiAnalysisNotes || null,
+      created_at: bg.createdAt || new Date().toISOString(),
+      created_by_name: bg.createdByName || null
+    }]);
+    if (error && !isMissingRelationError(error)) {
+      console.warn('Erro ao salvar birthday_backgrounds no Supabase:', error.message);
+    }
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteBirthdayBackgroundFromSupabase(bgId: string): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !bgId) return false;
+  try {
+    const { error } = await clientDb.from('birthday_backgrounds').delete().eq('id', bgId);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncBirthdayGroupToSupabase(grp: BirthdayGroup): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !grp.id) return false;
+  try {
+    const { error } = await clientDb.from('birthday_groups').upsert([{
+      id: grp.id,
+      client_project_id: grp.clientProjectId,
+      name: grp.name,
+      background_id: grp.backgroundId,
+      default_message_id: grp.defaultMessageId || null,
+      created_at: grp.createdAt || new Date().toISOString()
+    }]);
+    if (error && !isMissingRelationError(error)) {
+      console.warn('Erro ao salvar birthday_groups no Supabase:', error.message);
+    }
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteBirthdayGroupFromSupabase(grpId: string): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !grpId) return false;
+  try {
+    const { error } = await clientDb.from('birthday_groups').delete().eq('id', grpId);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncBirthdayMessageToSupabase(msg: BirthdayMessage): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !msg.id) return false;
+  try {
+    const { error } = await clientDb.from('birthday_messages').upsert([{
+      id: msg.id,
+      client_project_id: msg.clientProjectId,
+      title: msg.title,
+      text: msg.text,
+      created_at: msg.createdAt || new Date().toISOString()
+    }]);
+    if (error && !isMissingRelationError(error)) {
+      console.warn('Erro ao salvar birthday_messages no Supabase:', error.message);
+    }
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteBirthdayMessageFromSupabase(msgId: string): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !msgId) return false;
+  try {
+    const { error } = await clientDb.from('birthday_messages').delete().eq('id', msgId);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncBirthdayPersonToSupabase(person: BirthdayPerson): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !person.id) return false;
+  try {
+    const { error } = await clientDb.from('birthday_people').upsert([{
+      id: person.id,
+      client_project_id: person.clientProjectId,
+      name: person.name,
+      birth_day: person.birthDay,
+      birth_month: person.birthMonth,
+      group_id: person.groupId,
+      message_id: person.messageId || null,
+      photo_url: person.photoUrl || '',
+      photo_transform: person.photoTransform || { scale: 1.1, offsetX: 0, offsetY: 0 },
+      element_overrides: person.elementOverrides || null,
+      created_at: person.createdAt || new Date().toISOString(),
+      updated_at: person.updatedAt || new Date().toISOString(),
+      created_by_name: person.createdByName || null,
+      created_by_role: person.createdByRole || null
+    }]);
+    if (error && !isMissingRelationError(error)) {
+      console.warn('Erro ao salvar birthday_people no Supabase:', error.message);
+    }
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteBirthdayPersonFromSupabase(personId: string): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !personId) return false;
+  try {
+    const { error } = await clientDb.from('birthday_people').delete().eq('id', personId);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncBirthdayAuditLogToSupabase(entry: BirthdayAuditLog): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !entry.id) return false;
+  try {
+    const { error } = await clientDb.from('birthday_audit_logs').upsert([{
+      id: entry.id,
+      client_project_id: entry.clientProjectId,
+      timestamp: entry.timestamp || new Date().toISOString(),
+      actor_name: entry.actorName,
+      actor_email: entry.actorEmail || null,
+      actor_role: entry.actorRole,
+      action: entry.action,
+      target_type: entry.targetType,
+      target_label: entry.targetLabel,
+      details: entry.details || null
+    }]);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchBirthdaysFromSupabase(): Promise<{
+  backgrounds: BirthdayBackground[] | null;
+  groups: BirthdayGroup[] | null;
+  messages: BirthdayMessage[] | null;
+  people: BirthdayPerson[] | null;
+  auditLogs: BirthdayAuditLog[] | null;
+}> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb) {
+    return { backgrounds: null, groups: null, messages: null, people: null, auditLogs: null };
+  }
+  try {
+    const [bgRes, grpRes, msgRes, pplRes, auditRes] = await Promise.all([
+      clientDb.from('birthday_backgrounds').select('*'),
+      clientDb.from('birthday_groups').select('*'),
+      clientDb.from('birthday_messages').select('*'),
+      clientDb.from('birthday_people').select('*'),
+      clientDb.from('birthday_audit_logs').select('*').order('timestamp', { ascending: false }).limit(200)
+    ]);
+
+    const backgrounds: BirthdayBackground[] | null = bgRes.error
+      ? null
+      : (bgRes.data || []).map((r: any) => ({
+          id: r.id,
+          clientProjectId: r.client_project_id || '',
+          name: r.name || 'Plano de Fundo',
+          imageUrl: r.image_url || '',
+          width: Number(r.width || 1080),
+          height: Number(r.height || 1080),
+          cutoutRect: r.cutout_rect || { x: 20, y: 14, width: 60, height: 50 },
+          defaultElements: r.default_elements || {},
+          aiAnalysisNotes: r.ai_analysis_notes || undefined,
+          createdAt: r.created_at || new Date().toISOString(),
+          createdByName: r.created_by_name || undefined
+        }));
+
+    const groups: BirthdayGroup[] | null = grpRes.error
+      ? null
+      : (grpRes.data || []).map((r: any) => ({
+          id: r.id,
+          clientProjectId: r.client_project_id || '',
+          name: r.name || 'Grupo',
+          backgroundId: r.background_id || '',
+          defaultMessageId: r.default_message_id || undefined,
+          createdAt: r.created_at || new Date().toISOString()
+        }));
+
+    const messages: BirthdayMessage[] | null = msgRes.error
+      ? null
+      : (msgRes.data || []).map((r: any) => ({
+          id: r.id,
+          clientProjectId: r.client_project_id || '',
+          title: r.title || 'Mensagem',
+          text: r.text || '',
+          createdAt: r.created_at || new Date().toISOString()
+        }));
+
+    const people: BirthdayPerson[] | null = pplRes.error
+      ? null
+      : (pplRes.data || []).map((r: any) => ({
+          id: r.id,
+          clientProjectId: r.client_project_id || '',
+          name: r.name || 'Aniversariante',
+          birthDay: Number(r.birth_day || 1),
+          birthMonth: Number(r.birth_month || 1),
+          groupId: r.group_id || '',
+          messageId: r.message_id || '',
+          photoUrl: r.photo_url || '',
+          photoTransform: r.photo_transform || { scale: 1.1, offsetX: 0, offsetY: 0 },
+          elementOverrides: r.element_overrides || undefined,
+          createdAt: r.created_at || new Date().toISOString(),
+          updatedAt: r.updated_at || new Date().toISOString(),
+          createdByName: r.created_by_name || undefined,
+          createdByRole: (r.created_by_role as UserRole) || undefined
+        }));
+
+    const auditLogs: BirthdayAuditLog[] | null = auditRes.error
+      ? null
+      : (auditRes.data || []).map((r: any) => ({
+          id: r.id,
+          clientProjectId: r.client_project_id || '',
+          timestamp: r.timestamp || new Date().toISOString(),
+          actorName: r.actor_name || 'Usuário',
+          actorEmail: r.actor_email || undefined,
+          actorRole: (r.actor_role as UserRole) || 'social_media',
+          action: r.action || '',
+          targetType: r.target_type || 'aniversariante',
+          targetLabel: r.target_label || '',
+          details: r.details || undefined
+        }));
+
+    return { backgrounds, groups, messages, people, auditLogs };
+  } catch {
+    return { backgrounds: null, groups: null, messages: null, people: null, auditLogs: null };
+  }
+}
+
 
 

@@ -19,6 +19,7 @@ import {
 } from './BirthdayInteractiveCanvas';
 import {
   computeAutoFaceFraming,
+  dataUrlToFile,
   detectPngTransparentCutout,
   fileToOptimizedDataUrl,
   formatBirthdayDay,
@@ -27,7 +28,7 @@ import {
   PORTUGUESE_MONTHS_SHORT,
   renderBirthdayArtToDataUrl,
 } from '../utils/birthdayCanvas';
-import { getSupabaseClient, isSupabaseConfigured, uploadMediaToSupabase } from '../lib/supabase';
+import { getSupabaseClient, hasSupabaseCredentials, uploadMediaToSupabase } from '../lib/supabase';
 import {
   Cake,
   Upload,
@@ -89,6 +90,7 @@ interface BirthdaysSectionProps {
   onDeletePerson: (personId: string) => void;
   onRecordAudit: (entry: Omit<BirthdayAuditLog, 'id' | 'timestamp' | 'clientProjectId'>) => void;
   onSendArtToMural: (post: Omit<PostItem, 'id' | 'createdAt' | 'updatedAt' | 'comments'>) => void;
+  onBirthdayActivity?: () => void;
 }
 
 type SubView = 'studio' | 'list' | 'frames' | 'messages' | 'audit';
@@ -119,6 +121,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
   onDeletePerson,
   onRecordAudit,
   onSendArtToMural,
+  onBirthdayActivity,
 }) => {
   const [subView, setSubView] = useState<SubView>('studio');
   const [activeGroupFilter, setActiveGroupFilter] = useState<string>('todos');
@@ -132,19 +135,32 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
   const [loginError, setLoginError] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
+  const draftStorageKey = `social_saas_bday_studio_draft_${client.id}`;
+  const readStudioDraft = () => {
+    try {
+      const raw = sessionStorage.getItem(draftStorageKey);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  };
+  const initialDraft = readStudioDraft();
+
   // New / Edit Person Form State (Estúdio)
-  const [editingPersonId, setEditingPersonId] = useState<string | null>(null);
-  const [newName, setNewName] = useState('');
-  const [newDay, setNewDay] = useState<number>(new Date().getDate());
-  const [newMonth, setNewMonth] = useState<number>(new Date().getMonth() + 1);
-  const [newGroupId, setNewGroupId] = useState<string>(groups[0]?.id || '');
-  const [newMessageId, setNewMessageId] = useState<string>(messages[0]?.id || '');
-  const [newPhotoUrl, setNewPhotoUrl] = useState<string>('');
-  const [newPhotoTransform, setNewPhotoTransform] = useState<BirthdayPhotoTransform>({
-    scale: 1.1,
-    offsetX: 0,
-    offsetY: 0,
-  });
+  const [editingPersonId, setEditingPersonId] = useState<string | null>(initialDraft?.editingPersonId || null);
+  const [newName, setNewName] = useState<string>(initialDraft?.newName || '');
+  const [newDay, setNewDay] = useState<number>(initialDraft?.newDay || new Date().getDate());
+  const [newMonth, setNewMonth] = useState<number>(initialDraft?.newMonth || new Date().getMonth() + 1);
+  const [newGroupId, setNewGroupId] = useState<string>(initialDraft?.newGroupId || groups[0]?.id || '');
+  const [newMessageId, setNewMessageId] = useState<string>(initialDraft?.newMessageId || messages[0]?.id || '');
+  const [newPhotoUrl, setNewPhotoUrl] = useState<string>(initialDraft?.newPhotoUrl || '');
+  const [newPhotoTransform, setNewPhotoTransform] = useState<BirthdayPhotoTransform>(
+    initialDraft?.newPhotoTransform || {
+      scale: 1.1,
+      offsetX: 0,
+      offsetY: 0,
+    }
+  );
   const [isFramingPhoto, setIsFramingPhoto] = useState(false);
   const [framingStatus, setFramingStatus] = useState<string | null>(null);
 
@@ -207,23 +223,79 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
   useEffect(() => {
     setLoginName(client.contactName || '');
     setLoginEmail(client.email || '');
+  }, [client.contactName, client.email]);
+
+  useEffect(() => {
     setLoginPassword('');
     setLoginError(null);
     setActiveGroupFilter('todos');
     setSelectedPersonId(null);
     setSelectedElement(null);
-    setEditingPersonId(null);
     setEditingListPersonId(null);
     setEditModalPersonId(null);
     setEditingBgId(null);
     setEditingGroupId(null);
+
+    try {
+      const rawDraft = sessionStorage.getItem(`social_saas_bday_studio_draft_${client.id}`);
+      const parsedDraft = rawDraft ? JSON.parse(rawDraft) : null;
+      setEditingPersonId(parsedDraft?.editingPersonId || null);
+      setNewName(parsedDraft?.newName || '');
+      setNewDay(parsedDraft?.newDay || new Date().getDate());
+      setNewMonth(parsedDraft?.newMonth || new Date().getMonth() + 1);
+      setNewGroupId(parsedDraft?.newGroupId || groups[0]?.id || '');
+      setNewMessageId(parsedDraft?.newMessageId || messages[0]?.id || '');
+      setNewPhotoUrl(parsedDraft?.newPhotoUrl || '');
+      setNewPhotoTransform(parsedDraft?.newPhotoTransform || { scale: 1.1, offsetX: 0, offsetY: 0 });
+    } catch {
+      setEditingPersonId(null);
+      setNewName('');
+      setNewPhotoUrl('');
+    }
+
     try {
       const raw = localStorage.getItem(`social_saas_bday_marked_${client.id}`);
       setMarkedForCardIds(raw ? JSON.parse(raw) : []);
     } catch {
       setMarkedForCardIds([]);
     }
-  }, [client.id, client.contactName, client.email]);
+  }, [client.id]);
+
+  // Persiste rascunho digitado no formulário Novo/Editar Aniversariante para nunca perder dados ao selecionar foto
+  useEffect(() => {
+    try {
+      if (!newName && !newPhotoUrl && !editingPersonId) {
+        sessionStorage.removeItem(draftStorageKey);
+        return;
+      }
+      const safePhotoForDraft = newPhotoUrl.length < 400_000 ? newPhotoUrl : '';
+      sessionStorage.setItem(
+        draftStorageKey,
+        JSON.stringify({
+          editingPersonId,
+          newName,
+          newDay,
+          newMonth,
+          newGroupId,
+          newMessageId,
+          newPhotoUrl: safePhotoForDraft,
+          newPhotoTransform,
+        })
+      );
+    } catch {
+      // ignore quota error
+    }
+  }, [
+    draftStorageKey,
+    editingPersonId,
+    newName,
+    newDay,
+    newMonth,
+    newGroupId,
+    newMessageId,
+    newPhotoUrl,
+    newPhotoTransform,
+  ]);
 
   useEffect(() => {
     try {
@@ -393,7 +465,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
     setIsLoggingIn(true);
     try {
       let method: 'supabase' | 'audit_login' = 'audit_login';
-      if (isSupabaseConfigured && loginPassword.trim().length >= 6) {
+      if (hasSupabaseCredentials() && loginPassword.trim().length >= 6) {
         const sb = getSupabaseClient();
         if (sb) {
           const { data, error } = await sb.auth.signInWithPassword({
@@ -548,30 +620,61 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
     }
   };
 
+  const processAndStoreBirthdayImage = async (
+    file: File,
+    folder: string,
+    preserveTransparency: boolean
+  ): Promise<{ storedUrl: string; optimizedDataUrl: string; width: number; height: number }> => {
+    const optimized = await fileToOptimizedDataUrl(
+      file,
+      preserveTransparency ? 1200 : 960,
+      preserveTransparency,
+      0.84
+    );
+
+    let storedUrl = optimized.dataUrl;
+    if (hasSupabaseCredentials()) {
+      try {
+        const compactFile = dataUrlToFile(optimized.dataUrl, file.name, preserveTransparency);
+        const uploaded = await uploadMediaToSupabase(compactFile, folder);
+        if (uploaded.success && uploaded.url) {
+          storedUrl = uploaded.url;
+        }
+      } catch (uploadErr) {
+        console.warn('Fallback para imagem otimizada local em Aniversariantes:', uploadErr);
+      }
+    }
+
+    return {
+      storedUrl,
+      optimizedDataUrl: optimized.dataUrl,
+      width: optimized.width,
+      height: optimized.height,
+    };
+  };
+
   const handleUploadBackgroundPng = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
 
     if (backgrounds.length >= MAX_BACKGROUNDS) {
+      inputEl.value = '';
       notify(`Limite máximo de ${MAX_BACKGROUNDS} planos de fundo atingido.`);
       return;
     }
 
+    onBirthdayActivity?.();
     setIsUploadingBg(true);
     try {
       // Sempre preserva transparência PNG no DataURL para o recorte alpha
-      const optimized = await fileToOptimizedDataUrl(file, 1400, true);
-      const detected = await detectPngTransparentCutout(optimized.dataUrl);
+      const { storedUrl, optimizedDataUrl } = await processAndStoreBirthdayImage(
+        file,
+        `birthdays-frames/${client.id}`,
+        true
+      );
+      const detected = await detectPngTransparentCutout(optimizedDataUrl);
       const initialElements = getDefaultElementSet(detected.cutoutRect);
-
-      let storedUrl = optimized.dataUrl;
-      if (isSupabaseConfigured) {
-        const uploaded = await uploadMediaToSupabase(file, `birthdays-frames/${client.id}`);
-        if (uploaded.success && uploaded.url) {
-          storedUrl = uploaded.url;
-        }
-      }
 
       const targetGroup = groups.find((g) => g.id === selectedBgGroupId) || groups[0];
       const bgTitle =
@@ -613,11 +716,12 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
       });
 
       // Chama IA para analisar elementos visuais do plano de fundo PNG e evitar sobreposição de textos
-      await analyzeBackgroundWithAI(newBg, optimized.dataUrl);
+      await analyzeBackgroundWithAI(newBg, optimizedDataUrl);
     } catch (err) {
       console.error('Erro no upload de plano de fundo PNG:', err);
       notify('Erro ao processar arquivo PNG. Verifique se é uma imagem PNG válida com área transparente.');
     } finally {
+      inputEl.value = '';
       setIsUploadingBg(false);
     }
   };
@@ -650,22 +754,19 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
     bg: BirthdayBackground,
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
 
+    onBirthdayActivity?.();
     setIsUploadingBg(true);
     try {
-      const optimized = await fileToOptimizedDataUrl(file, 1400, true);
-      const detected = await detectPngTransparentCutout(optimized.dataUrl);
-
-      let storedUrl = optimized.dataUrl;
-      if (isSupabaseConfigured) {
-        const uploaded = await uploadMediaToSupabase(file, `birthdays-frames/${client.id}`);
-        if (uploaded.success && uploaded.url) {
-          storedUrl = uploaded.url;
-        }
-      }
+      const { storedUrl, optimizedDataUrl } = await processAndStoreBirthdayImage(
+        file,
+        `birthdays-frames/${client.id}`,
+        true
+      );
+      const detected = await detectPngTransparentCutout(optimizedDataUrl);
 
       const updatedBg: BirthdayBackground = {
         ...bg,
@@ -685,11 +786,12 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
         targetLabel: updatedBg.name,
         details: `Nova janela transparente: ${detected.cutoutRect.width.toFixed(0)}% x ${detected.cutoutRect.height.toFixed(0)}%`,
       });
-      await analyzeBackgroundWithAI(updatedBg, optimized.dataUrl);
+      await analyzeBackgroundWithAI(updatedBg, optimizedDataUrl);
     } catch (err) {
       console.error('Erro ao substituir PNG:', err);
       notify('Erro ao substituir imagem PNG. Verifique se o arquivo é um PNG válido.');
     } finally {
+      inputEl.value = '';
       setIsUploadingBg(false);
     }
   };
@@ -848,30 +950,145 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
   };
 
   const handlePersonPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
 
+    onBirthdayActivity?.();
     setIsFramingPhoto(true);
+    setFramingStatus('Otimizando e enviando foto...');
     try {
-      const optimized = await fileToOptimizedDataUrl(file, 1200, false);
-      let finalUrl = optimized.dataUrl;
-      if (isSupabaseConfigured) {
-        const uploaded = await uploadMediaToSupabase(file, `birthdays-people/${client.id}`);
-        if (uploaded.success && uploaded.url) {
-          finalUrl = uploaded.url;
-        }
-      }
+      const { storedUrl, optimizedDataUrl } = await processAndStoreBirthdayImage(
+        file,
+        `birthdays-people/${client.id}`,
+        false
+      );
 
-      setNewPhotoUrl(finalUrl);
-      const chosenGroup = groups.find((g) => g.id === (newGroupId || groups[0]?.id));
+      setNewPhotoUrl(storedUrl);
+      const effectiveGroupId = newGroupId || groups[0]?.id || '';
+      const effectiveMsgId = newMessageId || messages[0]?.id || '';
+      const chosenGroup = groups.find((g) => g.id === effectiveGroupId);
       const chosenBg = backgrounds.find((b) => b.id === chosenGroup?.backgroundId) || backgrounds[0];
-      const aiTransform = await runAiFaceFraming(optimized.dataUrl, chosenBg);
+      const aiTransform = await runAiFaceFraming(optimizedDataUrl, chosenBg);
       setNewPhotoTransform(aiTransform);
+
+      const cleanTypedName = newName.trim();
+      const clampedDay = Math.max(1, Math.min(31, Number(newDay) || 1));
+      const clampedMonth = Math.max(1, Math.min(12, Number(newMonth) || 1));
+
+      if (editingPersonId) {
+        const existing = people.find((p) => p.id === editingPersonId);
+        if (existing) {
+          const updated: BirthdayPerson = {
+            ...existing,
+            name: cleanTypedName || existing.name,
+            birthDay: clampedDay,
+            birthMonth: clampedMonth,
+            groupId: effectiveGroupId || existing.groupId,
+            messageId: effectiveMsgId || existing.messageId,
+            photoUrl: storedUrl,
+            photoTransform: aiTransform,
+            updatedAt: new Date().toISOString(),
+          };
+          onUpdatePerson(updated);
+          setSelectedPersonId(updated.id);
+          setFramingStatus('✓ Foto salva e enquadrada no aniversariante!');
+          onRecordAudit({
+            actorName: actorIdentity.name,
+            actorEmail: actorIdentity.email,
+            actorRole: actorIdentity.role,
+            action: 'Enviou Foto do Aniversariante',
+            targetType: 'aniversariante',
+            targetLabel: updated.name,
+          });
+          notify(`Foto de "${updated.name}" salva e enquadrada!`);
+        }
+      } else if (cleanTypedName) {
+        // Se o nome já foi digitado, salva imediatamente mantendo os dados visíveis no formulário
+        const newPerson: BirthdayPerson = {
+          id: `bday-${Date.now()}`,
+          clientProjectId: client.id,
+          name: cleanTypedName,
+          birthDay: clampedDay,
+          birthMonth: clampedMonth,
+          groupId: effectiveGroupId,
+          messageId: effectiveMsgId,
+          photoUrl: storedUrl,
+          photoTransform: aiTransform,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          createdByName: actorIdentity.name,
+          createdByRole: actorIdentity.role,
+        };
+        onSavePerson(newPerson);
+        setSelectedPersonId(newPerson.id);
+        setEditingPersonId(newPerson.id);
+        setFramingStatus('✓ Aniversariante e foto salvos! Arte gerada ao lado.');
+        onRecordAudit({
+          actorName: actorIdentity.name,
+          actorEmail: actorIdentity.email,
+          actorRole: actorIdentity.role,
+          action: 'Cadastrou Aniversariante com Foto',
+          targetType: 'aniversariante',
+          targetLabel: `${newPerson.name} (${formatBirthdayDay(newPerson.birthDay)}/${formatBirthdayMonthShort(newPerson.birthMonth)})`,
+          details: `Grupo: ${chosenGroup?.name || 'Sem grupo'}`,
+        });
+        notify(`"${newPerson.name}" salvo com foto e arte gerada!`);
+      } else {
+        setFramingStatus('✓ Foto carregada! Preencha o nome e clique em Gerar Arte Individual.');
+      }
     } catch (err) {
       console.error('Erro ao processar foto do aniversariante:', err);
       notify('Não foi possível carregar a foto. Tente outra imagem JPG ou PNG.');
     } finally {
+      inputEl.value = '';
+      setIsFramingPhoto(false);
+    }
+  };
+
+  const handleActivePersonPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    if (!file || !activePerson) {
+      inputEl.value = '';
+      return;
+    }
+
+    onBirthdayActivity?.();
+    setIsFramingPhoto(true);
+    setFramingStatus('Otimizando e salvando foto...');
+    try {
+      const { storedUrl, optimizedDataUrl } = await processAndStoreBirthdayImage(
+        file,
+        `birthdays-people/${client.id}`,
+        false
+      );
+      const aiTransform = await runAiFaceFraming(optimizedDataUrl, activeBackground || undefined);
+      const updated: BirthdayPerson = {
+        ...activePerson,
+        photoUrl: storedUrl,
+        photoTransform: aiTransform,
+        updatedAt: new Date().toISOString(),
+      };
+      onUpdatePerson(updated);
+      if (editingPersonId === activePerson.id) {
+        setNewPhotoUrl(storedUrl);
+        setNewPhotoTransform(aiTransform);
+      }
+      onRecordAudit({
+        actorName: actorIdentity.name,
+        actorEmail: actorIdentity.email,
+        actorRole: actorIdentity.role,
+        action: 'Atualizou Foto no Estúdio',
+        targetType: 'aniversariante',
+        targetLabel: activePerson.name,
+      });
+      notify(`Foto de "${activePerson.name}" armazenada e enquadrada no cartão!`);
+    } catch (err) {
+      console.error('Erro ao atualizar foto no estúdio:', err);
+      notify('Não foi possível salvar a foto. Tente outra imagem JPG ou PNG.');
+    } finally {
+      inputEl.value = '';
       setIsFramingPhoto(false);
     }
   };
@@ -886,6 +1103,9 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
     setNewPhotoUrl('');
     setNewPhotoTransform({ scale: 1.1, offsetX: 0, offsetY: 0 });
     setFramingStatus(null);
+    try {
+      sessionStorage.removeItem(draftStorageKey);
+    } catch {}
   };
 
   const startEditingPersonInStudio = (person: BirthdayPerson) => {
@@ -929,26 +1149,24 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
   };
 
   const handleEditModalPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
 
+    onBirthdayActivity?.();
     setIsEditModalFraming(true);
-    setEditModalFramingStatus('Carregando foto e enquadrando rosto com IA...');
+    setEditModalFramingStatus('Otimizando foto e enquadrando rosto com IA...');
     try {
-      const optimized = await fileToOptimizedDataUrl(file, 1200, false);
-      let finalUrl = optimized.dataUrl;
-      if (isSupabaseConfigured) {
-        const uploaded = await uploadMediaToSupabase(file, `birthdays-people/${client.id}`);
-        if (uploaded.success && uploaded.url) {
-          finalUrl = uploaded.url;
-        }
-      }
+      const { storedUrl, optimizedDataUrl } = await processAndStoreBirthdayImage(
+        file,
+        `birthdays-people/${client.id}`,
+        false
+      );
 
-      setEditModalPhotoUrl(finalUrl);
+      setEditModalPhotoUrl(storedUrl);
       const chosenGroup = groups.find((g) => g.id === (editModalGroupId || groups[0]?.id));
       const chosenBg = backgrounds.find((b) => b.id === chosenGroup?.backgroundId) || backgrounds[0];
-      const aiTransform = await runAiFaceFraming(optimized.dataUrl, chosenBg);
+      const aiTransform = await runAiFaceFraming(optimizedDataUrl, chosenBg);
       setEditModalPhotoTransform(aiTransform);
       setEditModalFramingStatus('✨ Foto carregada e enquadrada pela IA!');
     } catch (err) {
@@ -956,6 +1174,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
       setEditModalFramingStatus('Não foi possível carregar a foto. Tente outra imagem JPG ou PNG.');
       notify('Não foi possível carregar a foto. Tente outra imagem JPG ou PNG.');
     } finally {
+      inputEl.value = '';
       setIsEditModalFraming(false);
     }
   };
@@ -1538,8 +1757,8 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                     onClick={resetStudioPersonForm}
                     className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] font-bold flex items-center gap-1"
                   >
-                    <X className="w-3 h-3" />
-                    <span>Cancelar</span>
+                    <Plus className="w-3 h-3" />
+                    <span>Novo Cadastro</span>
                   </button>
                 ) : (
                   <span className="text-[11px] text-slate-400">1 arte individual gerada</span>
@@ -1637,6 +1856,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                       <input
                         type="file"
                         accept="image/*"
+                        onClick={() => onBirthdayActivity?.()}
                         onChange={handlePersonPhotoUpload}
                         className="hidden"
                       />
@@ -2044,20 +2264,36 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
 
                   {/* Painel de Grupo, Mensagem & Enquadramento da Foto na Janela Transparente */}
                   <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="text-xs font-extrabold text-white">Foto, Grupo & Mensagem</span>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const framed = await runAiFaceFraming(activePerson.photoUrl, activeBackground);
-                          onUpdatePerson({ ...activePerson, photoTransform: framed, updatedAt: new Date().toISOString() });
-                        }}
-                        disabled={isFramingPhoto}
-                        className="px-2 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-300 text-[10px] font-bold flex items-center gap-1"
-                      >
-                        {isFramingPhoto ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wand2 className="w-3 h-3" />}
-                        <span>Re-enquadrar IA</span>
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <label className="cursor-pointer px-2.5 py-1 rounded-lg bg-pink-600/25 hover:bg-pink-600/40 text-pink-200 border border-pink-500/30 text-[10px] font-bold flex items-center gap-1">
+                          {isFramingPhoto ? <Loader2 className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />}
+                          <span>{activePerson.photoUrl ? 'Trocar Foto' : 'Enviar Foto'}</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            disabled={isFramingPhoto}
+                            onClick={() => onBirthdayActivity?.()}
+                            onChange={handleActivePersonPhotoUpload}
+                            className="hidden"
+                          />
+                        </label>
+                        {activePerson.photoUrl && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const framed = await runAiFaceFraming(activePerson.photoUrl, activeBackground);
+                              onUpdatePerson({ ...activePerson, photoTransform: framed, updatedAt: new Date().toISOString() });
+                            }}
+                            disabled={isFramingPhoto}
+                            className="px-2 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-300 text-[10px] font-bold flex items-center gap-1"
+                          >
+                            {isFramingPhoto ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wand2 className="w-3 h-3" />}
+                            <span>Re-enquadrar IA</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-2 gap-2">
@@ -2617,6 +2853,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                   type="file"
                   accept="image/png"
                   disabled={backgrounds.length >= MAX_BACKGROUNDS || groups.length === 0 || isUploadingBg}
+                  onClick={() => onBirthdayActivity?.()}
                   onChange={handleUploadBackgroundPng}
                   className="hidden"
                 />
@@ -2664,6 +2901,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                           type="file"
                           accept="image/png"
                           disabled={isUploadingBg}
+                          onClick={() => onBirthdayActivity?.()}
                           onChange={(e) => handleReplaceBackgroundPng(bg, e)}
                           className="hidden"
                         />
@@ -3291,6 +3529,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                         type="file"
                         accept="image/*"
                         disabled={isEditModalFraming}
+                        onClick={() => onBirthdayActivity?.()}
                         onChange={handleEditModalPhotoUpload}
                         className="hidden"
                       />

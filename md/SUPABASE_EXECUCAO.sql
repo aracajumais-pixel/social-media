@@ -13,6 +13,59 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- Garante compatibilidade caso public.profiles já existisse com tipo ENUM (ex: user_role) ou restrições antigas
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS full_name TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS role TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+
+DO $$
+DECLARE
+  c RECORD;
+  p RECORD;
+BEGIN
+  -- 1) Remove políticas antigas que possam referenciar profiles.role ou tipo user_role (serão recriadas na seção 10)
+  FOR p IN
+    SELECT schemaname, tablename, policyname
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename IN (
+        'profiles', 'clients', 'posts', 'post_comments_audit',
+        'social_medias', 'approval_records', 'client_tasks', 'inspirations', 'receipts'
+      )
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', p.policyname, p.schemaname, p.tablename);
+  END LOOP;
+
+  -- 2) Remove constraints CHECK antigas em public.profiles
+  FOR c IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.profiles'::regclass
+      AND contype = 'c'
+  LOOP
+    EXECUTE format('ALTER TABLE public.profiles DROP CONSTRAINT IF EXISTS %I', c.conname);
+  END LOOP;
+
+  -- 3) Converte role de eventual ENUM (user_role) para TEXT sem erro de cast
+  ALTER TABLE public.profiles ALTER COLUMN role DROP DEFAULT;
+  ALTER TABLE public.profiles ALTER COLUMN role TYPE TEXT USING role::text;
+  ALTER TABLE public.profiles ALTER COLUMN role SET DEFAULT 'social_media';
+END $$;
+
+UPDATE public.profiles
+SET role = CASE
+  WHEN role::text IN ('DEVWEBAPP', 'gestor') THEN 'DEVWEBAPP'
+  WHEN role::text IN ('client', 'cliente') THEN 'client'
+  ELSE 'social_media'
+END
+WHERE role IS NULL OR role::text NOT IN ('DEVWEBAPP', 'social_media', 'client');
+
+ALTER TABLE public.profiles
+  ADD CONSTRAINT profiles_role_check
+  CHECK (role IN ('DEVWEBAPP', 'social_media', 'client'));
+
 -- 2. TABELA DE CLIENTES
 CREATE TABLE IF NOT EXISTS public.clients (
   id TEXT PRIMARY KEY,
@@ -166,6 +219,68 @@ CREATE TABLE IF NOT EXISTS public.receipts (
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 8B. TABELAS DO MÓDULO ANIVERSARIANTES (MOLDURAS, GRUPOS, MENSAGENS, PESSOAS/FOTOS, AUDITORIA)
+CREATE TABLE IF NOT EXISTS public.birthday_backgrounds (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  image_url TEXT NOT NULL,
+  width INTEGER DEFAULT 1080,
+  height INTEGER DEFAULT 1080,
+  cutout_rect JSONB DEFAULT '{"x":20,"y":14,"width":60,"height":50}'::jsonb,
+  default_elements JSONB DEFAULT '{}'::jsonb,
+  ai_analysis_notes TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  created_by_name TEXT
+);
+
+CREATE TABLE IF NOT EXISTS public.birthday_groups (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  background_id TEXT NOT NULL,
+  default_message_id TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.birthday_messages (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.birthday_people (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  birth_day INTEGER NOT NULL DEFAULT 1,
+  birth_month INTEGER NOT NULL DEFAULT 1,
+  group_id TEXT NOT NULL,
+  message_id TEXT,
+  photo_url TEXT DEFAULT '',
+  photo_transform JSONB DEFAULT '{"scale":1.1,"offsetX":0,"offsetY":0}'::jsonb,
+  element_overrides JSONB,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  created_by_name TEXT,
+  created_by_role TEXT
+);
+
+CREATE TABLE IF NOT EXISTS public.birthday_audit_logs (
+  id TEXT PRIMARY KEY,
+  client_project_id TEXT NOT NULL,
+  timestamp TIMESTAMPTZ DEFAULT NOW(),
+  actor_name TEXT NOT NULL,
+  actor_email TEXT,
+  actor_role TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_label TEXT NOT NULL,
+  details TEXT
+);
+
 -- ============================================================================
 -- 9. FUNÇÕES AUXILIARES DE SEGURANÇA E TRIGGER DE PERFIL
 -- ============================================================================
@@ -178,6 +293,7 @@ AS $$
   SELECT lower(coalesce(auth.jwt() ->> 'email', ''));
 $$;
 
+DROP FUNCTION IF EXISTS public.current_app_role() CASCADE;
 CREATE OR REPLACE FUNCTION public.current_app_role()
 RETURNS TEXT
 LANGUAGE SQL
@@ -185,7 +301,7 @@ STABLE
 SECURITY DEFINER
 SET search_path = public
 AS $$
-  SELECT role FROM public.profiles WHERE id = auth.uid() LIMIT 1;
+  SELECT role::text FROM public.profiles WHERE id = auth.uid() LIMIT 1;
 $$;
 
 CREATE OR REPLACE FUNCTION public.is_gestor()
@@ -266,39 +382,68 @@ CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, auth
 AS $$
 DECLARE
   assigned_role TEXT;
   matched_name TEXT;
+  user_email TEXT;
 BEGIN
+  user_email := lower(trim(coalesce(new.email, '')));
+
   -- Todo novo acesso pela tela de login entra com perfil de Social Media (isolado por carteira).
   -- Apenas e-mails previamente cadastrados exclusivamente na tabela de clientes recebem perfil 'client'.
   -- Promoção para Gestor (DEVWEBAPP) é feita manualmente via SQL no final deste script.
-  IF EXISTS (SELECT 1 FROM public.social_medias WHERE lower(coalesce(email, '')) = lower(coalesce(new.email, ''))) THEN
-    assigned_role := 'social_media';
-    SELECT name INTO matched_name FROM public.social_medias WHERE lower(coalesce(email, '')) = lower(coalesce(new.email, '')) LIMIT 1;
-  ELSIF EXISTS (SELECT 1 FROM public.clients WHERE lower(coalesce(email, '')) = lower(coalesce(new.email, ''))) THEN
-    assigned_role := 'client';
-    SELECT coalesce(nullif(contact_name, ''), name) INTO matched_name FROM public.clients WHERE lower(coalesce(email, '')) = lower(coalesce(new.email, '')) LIMIT 1;
-  ELSE
-    assigned_role := 'social_media';
-  END IF;
+  BEGIN
+    IF user_email <> '' AND EXISTS (SELECT 1 FROM public.social_medias WHERE lower(coalesce(email, '')) = user_email) THEN
+      assigned_role := 'social_media';
+      SELECT name INTO matched_name FROM public.social_medias WHERE lower(coalesce(email, '')) = user_email LIMIT 1;
+    ELSIF user_email <> '' AND EXISTS (SELECT 1 FROM public.clients WHERE lower(coalesce(email, '')) = user_email) THEN
+      assigned_role := 'client';
+      SELECT coalesce(nullif(contact_name, ''), name) INTO matched_name FROM public.clients WHERE lower(coalesce(email, '')) = user_email LIMIT 1;
+    ELSE
+      assigned_role := 'social_media';
+    END IF;
 
-  INSERT INTO public.profiles (id, email, full_name, role)
-  VALUES (
-    new.id,
-    coalesce(new.email, ''),
-    coalesce(matched_name, new.raw_user_meta_data ->> 'full_name', split_part(coalesce(new.email, ''), '@', 1)),
-    assigned_role
-  )
-  ON CONFLICT (id) DO NOTHING;
+    -- Remove eventual perfil órfão antigo com o mesmo e-mail para evitar conflito de UNIQUE
+    IF user_email <> '' THEN
+      BEGIN
+        DELETE FROM public.profiles p
+        WHERE lower(coalesce(p.email, '')) = user_email
+          AND p.id <> new.id
+          AND NOT EXISTS (SELECT 1 FROM auth.users u WHERE u.id = p.id);
+      EXCEPTION WHEN OTHERS THEN
+        NULL;
+      END;
+    END IF;
+
+    INSERT INTO public.profiles (id, email, full_name, role)
+    VALUES (
+      new.id,
+      coalesce(new.email, ''),
+      coalesce(
+        nullif(trim(matched_name), ''),
+        nullif(trim(new.raw_user_meta_data ->> 'full_name'), ''),
+        nullif(split_part(coalesce(new.email, ''), '@', 1), ''),
+        'Social Media'
+      ),
+      assigned_role
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      email = EXCLUDED.email,
+      full_name = coalesce(nullif(public.profiles.full_name, ''), EXCLUDED.full_name),
+      updated_at = NOW();
+  EXCEPTION WHEN OTHERS THEN
+    -- Nunca bloqueia o cadastro em auth.users por erro secundário na tabela profiles
+    RAISE WARNING 'handle_new_user aviso para %: %', new.id, SQLERRM;
+  END;
 
   RETURN new;
 END;
 $$;
 
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+DROP TRIGGER IF EXISTS handle_new_user_trigger ON auth.users;
 CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users
   FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
@@ -316,6 +461,11 @@ ALTER TABLE public.approval_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.client_tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.inspirations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_backgrounds ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_people ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_audit_logs ENABLE ROW LEVEL SECURITY;
 
 -- Remove políticas permissivas antigas ("USING (true)")
 DROP POLICY IF EXISTS "Permitir acesso total clientes" ON public.clients;
@@ -332,6 +482,11 @@ DROP POLICY IF EXISTS "Profiles leitura autenticada" ON public.profiles;
 CREATE POLICY "Profiles leitura autenticada" ON public.profiles
   FOR SELECT TO authenticated
   USING (id = auth.uid() OR public.is_gestor());
+
+DROP POLICY IF EXISTS "Profiles insercao proprio autenticado" ON public.profiles;
+CREATE POLICY "Profiles insercao proprio autenticado" ON public.profiles
+  FOR INSERT TO authenticated
+  WITH CHECK (id = auth.uid() AND role IN ('social_media', 'client'));
 
 DROP POLICY IF EXISTS "Profiles atualizacao proprio ou gestor" ON public.profiles;
 CREATE POLICY "Profiles atualizacao proprio ou gestor" ON public.profiles
@@ -432,6 +587,68 @@ CREATE POLICY "Comments audit acesso por vinculo" ON public.post_comments_audit
   FOR ALL TO authenticated
   USING (public.is_my_client(client_id))
   WITH CHECK (public.is_my_client(client_id));
+
+-- Políticas: ANIVERSARIANTES (Molduras, Grupos, Mensagens, Pessoas/Fotos e Auditoria)
+DROP POLICY IF EXISTS "Birthday backgrounds acesso por vinculo" ON public.birthday_backgrounds;
+CREATE POLICY "Birthday backgrounds acesso por vinculo" ON public.birthday_backgrounds
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+DROP POLICY IF EXISTS "Birthday groups acesso por vinculo" ON public.birthday_groups;
+CREATE POLICY "Birthday groups acesso por vinculo" ON public.birthday_groups
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+DROP POLICY IF EXISTS "Birthday messages acesso por vinculo" ON public.birthday_messages;
+CREATE POLICY "Birthday messages acesso por vinculo" ON public.birthday_messages
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+DROP POLICY IF EXISTS "Birthday people acesso por vinculo" ON public.birthday_people;
+CREATE POLICY "Birthday people acesso por vinculo" ON public.birthday_people
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+DROP POLICY IF EXISTS "Birthday audit acesso por vinculo" ON public.birthday_audit_logs;
+CREATE POLICY "Birthday audit acesso por vinculo" ON public.birthday_audit_logs
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
+-- Bucket público 'media' no Supabase Storage para armazenar fotos de aniversariantes, molduras PNG e posts
+DO $$
+BEGIN
+  INSERT INTO storage.buckets (id, name, public)
+  VALUES ('media', 'media', true)
+  ON CONFLICT (id) DO UPDATE SET public = true;
+
+  DROP POLICY IF EXISTS "Media bucket public read" ON storage.objects;
+  CREATE POLICY "Media bucket public read" ON storage.objects
+    FOR SELECT
+    USING (bucket_id = 'media');
+
+  DROP POLICY IF EXISTS "Media bucket authenticated upload" ON storage.objects;
+  CREATE POLICY "Media bucket authenticated upload" ON storage.objects
+    FOR INSERT TO authenticated
+    WITH CHECK (bucket_id = 'media');
+
+  DROP POLICY IF EXISTS "Media bucket authenticated update" ON storage.objects;
+  CREATE POLICY "Media bucket authenticated update" ON storage.objects
+    FOR UPDATE TO authenticated
+    USING (bucket_id = 'media')
+    WITH CHECK (bucket_id = 'media');
+
+  DROP POLICY IF EXISTS "Media bucket authenticated delete" ON storage.objects;
+  CREATE POLICY "Media bucket authenticated delete" ON storage.objects
+    FOR DELETE TO authenticated
+    USING (bucket_id = 'media');
+EXCEPTION WHEN OTHERS THEN
+  RAISE NOTICE 'Aviso ao configurar bucket media: %', SQLERRM;
+END $$;
 
 -- Políticas: RECIBOS E APROVAÇÕES FINANCEIRAS (Somente Gestor e Social Media vinculado)
 DROP POLICY IF EXISTS "Receipts acesso gestor ou sm" ON public.receipts;

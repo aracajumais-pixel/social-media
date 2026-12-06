@@ -22,3 +22,9 @@ ON CONFLICT (id) DO UPDATE SET role = 'DEVWEBAPP';
 
 ### Garantir que o Social Media veja apenas os seus clientes
 No cadastro do Social Media dentro do painel, utilize o **mesmo e-mail** com o qual ele faz login no Supabase Auth. As regras de RLS vinculam automaticamente `social_medias.email` ao e-mail autenticado no token JWT.
+
+### Evitar redirecionamento para `localhost` na confirmação de e-mail
+No painel do **Supabase → Authentication → URL Configuration**, defina:
+- **Site URL:** `https://social-media-six-ashy.vercel.app`
+- **Redirect URLs:** `https://social-media-six-ashy.vercel.app/**`
+*(Opcional: em **Authentication → Providers → Email**, você pode desativar **Confirm email** se quiser que o primeiro acesso entre imediatamente sem precisar clicar no link do e-mail.)*
