@@ -448,6 +448,21 @@ CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users
   FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
 
+-- Backfill de perfis para contas criadas antes da criação/atualização da tabela profiles
+INSERT INTO public.profiles (id, email, full_name, role)
+SELECT
+  u.id,
+  coalesce(u.email, ''),
+  coalesce(nullif(trim(u.raw_user_meta_data ->> 'full_name'), ''), split_part(coalesce(u.email, ''), '@', 1), 'Social Media'),
+  CASE
+    WHEN lower(coalesce(u.email, '')) IN (SELECT lower(coalesce(sm.email, '')) FROM public.social_medias sm) THEN 'social_media'
+    WHEN lower(coalesce(u.email, '')) IN (SELECT lower(coalesce(c.email, '')) FROM public.clients c) THEN 'client'
+    ELSE 'social_media'
+  END
+FROM auth.users u
+WHERE NOT EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = u.id)
+ON CONFLICT (id) DO NOTHING;
+
 -- ============================================================================
 -- 10. HABILITAR RLS REAL (BLOQUEIO TOTAL PARA VISITANTES ANÔNIMOS)
 -- ============================================================================
@@ -618,6 +633,14 @@ CREATE POLICY "Birthday audit acesso por vinculo" ON public.birthday_audit_logs
   FOR ALL TO authenticated
   USING (public.is_my_client(client_project_id))
   WITH CHECK (public.is_my_client(client_project_id));
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON
+  public.birthday_backgrounds,
+  public.birthday_groups,
+  public.birthday_messages,
+  public.birthday_people,
+  public.birthday_audit_logs
+TO authenticated;
 
 -- Bucket público 'media' no Supabase Storage para armazenar fotos de aniversariantes, molduras PNG e posts
 DO $$

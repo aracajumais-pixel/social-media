@@ -46,7 +46,8 @@ import {
   syncBirthdayGroupToSupabase, deleteBirthdayGroupFromSupabase,
   syncBirthdayMessageToSupabase, deleteBirthdayMessageFromSupabase,
   syncBirthdayPersonToSupabase, deleteBirthdayPersonFromSupabase,
-  syncBirthdayAuditLogToSupabase
+  syncBirthdayAuditLogToSupabase, syncAllBirthdaysToSupabase,
+  BirthdaySyncResult
 } from './lib/supabase';
 import {
   fetchSharedServerState, saveSharedServerStatePatch, logoutLocalServerAccount,
@@ -191,12 +192,24 @@ export default function App() {
   const isRemoteHydratedRef = React.useRef(false);
   const [isRemoteHydrated, setIsRemoteHydrated] = useState(false);
   const autoCreatedSmForUserRef = React.useRef<string | null>(null);
+  const cleanedAutoSeededClientsRef = React.useRef<Set<string>>(new Set());
   const lastLocalBirthdayMutationRef = React.useRef<number>(0);
   const lastFocusReloadRef = React.useRef<number>(0);
   const hasLoadedClientLinkOnceRef = React.useRef<boolean>(false);
   const authUserRef = React.useRef<AuthenticatedSessionUser | null>(authUser);
   authUserRef.current = authUser;
   const [tasksTableMissingInSupabase, setTasksTableMissingInSupabase] = useState(false);
+  const [birthdayDbStatus, setBirthdayDbStatus] = useState<{
+    checked: boolean;
+    missingTables: string[];
+    lastError: string | null;
+    isSyncing: boolean;
+  }>({
+    checked: false,
+    missingTables: [],
+    lastError: null,
+    isSyncing: false
+  });
   const [isManualSyncing, setIsManualSyncing] = useState(false);
 
   const serverAuthToken = authUser?.serverToken || null;
@@ -515,7 +528,15 @@ export default function App() {
         sbReady ? fetchReceiptsFromSupabase() : Promise.resolve(null),
         sbReady
           ? fetchBirthdaysFromSupabase()
-          : Promise.resolve({ backgrounds: null, groups: null, messages: null, people: null, auditLogs: null }),
+          : Promise.resolve({
+              backgrounds: null,
+              groups: null,
+              messages: null,
+              people: null,
+              auditLogs: null,
+              missingTables: [] as string[],
+              errors: [] as string[]
+            }),
         readIndexedDbArray<BirthdayBackground>('social_saas_bday_backgrounds'),
         readIndexedDbArray<BirthdayGroup>('social_saas_bday_groups'),
         readIndexedDbArray<BirthdayMessage>('social_saas_bday_messages'),
@@ -620,56 +641,95 @@ export default function App() {
         setReceipts(serverState.receipts);
       }
 
+      if (sbReady && fetchedBirthdays) {
+        setBirthdayDbStatus(prev => ({
+          ...prev,
+          checked: true,
+          missingTables: fetchedBirthdays.missingTables || [],
+          lastError: fetchedBirthdays.errors && fetchedBirthdays.errors.length > 0 ? fetchedBirthdays.errors[0] : null,
+          isSyncing: false
+        }));
+      }
+
       // Evita sobrescrever fotos recém-enviadas durante um refetch disparado ao fechar o seletor de arquivos (window focus)
       const isRecentBirthdayEdit =
         isRemoteHydratedRef.current && Date.now() - lastLocalBirthdayMutationRef.current < 8000;
 
       if (!isRecentBirthdayEdit) {
-        const pickBirthdayList = <T,>(
+        const mergeById = <T extends { id: string }>(
           sbArr: T[] | null | undefined,
           srvArr: T[] | undefined,
           idbArr: T[] | null | undefined
         ): T[] | null => {
-          if (sbArr && sbArr.length > 0) return sbArr;
-          if (srvArr && srvArr.length > 0) return srvArr;
-          if (idbArr && idbArr.length > 0) return idbArr;
-          return null;
+          const map = new Map<string, T>();
+          // Prioridade: Supabase > Servidor local > IndexedDB, preservando registros ainda não gravados no banco
+          if (idbArr) idbArr.forEach(item => { if (item?.id) map.set(item.id, item); });
+          if (srvArr) srvArr.forEach(item => { if (item?.id) map.set(item.id, item); });
+          if (sbArr) sbArr.forEach(item => { if (item?.id) map.set(item.id, item); });
+          return map.size > 0 ? Array.from(map.values()) : (sbArr ? [] : null);
         };
 
-        const resolvedBg = pickBirthdayList(
+        const resolvedBg = mergeById(
           fetchedBirthdays?.backgrounds,
           serverState?.birthdayBackgrounds,
           idbBdayBg
         );
         if (resolvedBg) setBirthdayBackgrounds(resolvedBg);
 
-        const resolvedGrp = pickBirthdayList(
+        const resolvedGrp = mergeById(
           fetchedBirthdays?.groups,
           serverState?.birthdayGroups,
           idbBdayGrp
         );
         if (resolvedGrp) setBirthdayGroups(resolvedGrp);
 
-        const resolvedMsg = pickBirthdayList(
+        const resolvedMsg = mergeById(
           fetchedBirthdays?.messages,
           serverState?.birthdayMessages,
           idbBdayMsg
         );
         if (resolvedMsg) setBirthdayMessages(resolvedMsg);
 
-        const resolvedPpl = pickBirthdayList(
+        const resolvedPpl = mergeById(
           fetchedBirthdays?.people,
           serverState?.birthdayPeople,
           idbBdayPpl
         );
         if (resolvedPpl) setBirthdayPeople(resolvedPpl);
 
-        const resolvedAudit = pickBirthdayList(
+        const resolvedAudit = mergeById(
           fetchedBirthdays?.auditLogs,
           serverState?.birthdayAuditLogs,
           idbBdayAudit
         );
         if (resolvedAudit) setBirthdayAuditLogs(resolvedAudit);
+
+        // Reenvia automaticamente ao Supabase registros locais que ainda não existem no banco
+        if (
+          sbReady &&
+          fetchedBirthdays &&
+          (fetchedBirthdays.missingTables?.length || 0) === 0 &&
+          (fetchedBirthdays.errors?.length || 0) === 0
+        ) {
+          const sbBgIds = new Set((fetchedBirthdays.backgrounds || []).map(b => b.id));
+          const sbGrpIds = new Set((fetchedBirthdays.groups || []).map(g => g.id));
+          const sbMsgIds = new Set((fetchedBirthdays.messages || []).map(m => m.id));
+          const sbPplIds = new Set((fetchedBirthdays.people || []).map(p => p.id));
+
+          const pendingBg = (resolvedBg || []).filter(b => !sbBgIds.has(b.id));
+          const pendingGrp = (resolvedGrp || []).filter(g => !sbGrpIds.has(g.id));
+          const pendingMsg = (resolvedMsg || []).filter(m => !sbMsgIds.has(m.id));
+          const pendingPpl = (resolvedPpl || []).filter(p => !sbPplIds.has(p.id));
+
+          if (pendingBg.length > 0 || pendingGrp.length > 0 || pendingMsg.length > 0 || pendingPpl.length > 0) {
+            void syncAllBirthdaysToSupabase({
+              backgrounds: pendingBg,
+              groups: pendingGrp,
+              messages: pendingMsg,
+              people: pendingPpl
+            });
+          }
+        }
       }
     } catch (err) {
       console.warn('Erro ao carregar dados remotos na inicialização:', err);
@@ -1078,17 +1138,93 @@ export default function App() {
     : (urlSmParam || selectedClient.assignedSocialMediaId || clientAssignedSms[0]?.id || (selectedClient as any).createdBySocialMediaId);
   const responsibleSm = responsibleSmId ? (socialMedias.find(sm => sm.id === responsibleSmId) || clientAssignedSms[0]) : clientAssignedSms[0];
 
-  // Inicializa modelo de exemplo, grupos padrão (Adultos, Adolescentes, Crianças) e mensagens base por cliente válido
+  // Garante que cliente/social media pai existam no Supabase caso RLS negue escrita em birthday_* (42501)
+  const syncBirthdayItemWithAutoRetry = React.useCallback(async (
+    tableName: string,
+    clientProjectId: string,
+    syncFn: () => Promise<BirthdaySyncResult>
+  ) => {
+    if (!hasSupabaseCredentials()) return;
+    let res = await syncFn();
+    if (!res.ok && res.rlsDenied) {
+      const parentClient = clients.find(c => c.id === clientProjectId) || matchedAccessibleClient;
+      const parentSm = responsibleSm || activeSmObj;
+      if (parentSm) await syncSocialMediaToSupabase(parentSm);
+      if (parentClient && parentClient.id && parentClient.id !== 'novo-cliente') {
+        await syncClientToSupabase(parentClient);
+      }
+      res = await syncFn();
+    }
+
+    if (res.ok) {
+      setBirthdayDbStatus(prev => ({
+        ...prev,
+        checked: true,
+        missingTables: prev.missingTables.filter(t => t !== tableName),
+        lastError: null
+      }));
+    } else {
+      setBirthdayDbStatus(prev => ({
+        ...prev,
+        checked: true,
+        missingTables: res.missingTable
+          ? Array.from(new Set([...prev.missingTables, tableName]))
+          : prev.missingTables,
+        lastError: res.missingTable
+          ? prev.lastError
+          : res.rlsDenied
+            ? `Permissão negada pelo Supabase (RLS) ao gravar em ${tableName}. Execute o SQL atualizado no Supabase.`
+            : (res.error || `Erro ao gravar em ${tableName}`)
+      }));
+    }
+  }, [clients, matchedAccessibleClient, responsibleSm, activeSmObj]);
+
+  const handleRetryBirthdayDbSync = React.useCallback(async () => {
+    if (!hasSupabaseCredentials() || !scopedClientId || scopedClientId === 'novo-cliente') return;
+    setBirthdayDbStatus(prev => ({ ...prev, isSyncing: true, lastError: null }));
+    try {
+      const res = await syncAllBirthdaysToSupabase({
+        client: matchedAccessibleClient,
+        socialMedia: responsibleSm || activeSmObj || null,
+        backgrounds: birthdayBackgrounds.filter(b => b.clientProjectId === scopedClientId),
+        groups: birthdayGroups.filter(g => g.clientProjectId === scopedClientId),
+        messages: birthdayMessages.filter(m => m.clientProjectId === scopedClientId),
+        people: birthdayPeople.filter(p => p.clientProjectId === scopedClientId),
+        auditLogs: birthdayAuditLogs.filter(a => a.clientProjectId === scopedClientId)
+      });
+      setBirthdayDbStatus({
+        checked: true,
+        missingTables: res.missingTables,
+        lastError: res.missingTables.length > 0
+          ? null
+          : res.rlsDenied
+            ? 'Permissão negada pelo Supabase (RLS). Execute o script md/SUPABASE_EXECUCAO.sql no Supabase SQL Editor.'
+            : (res.error || null),
+        isSyncing: false
+      });
+    } catch (err: any) {
+      setBirthdayDbStatus(prev => ({
+        ...prev,
+        checked: true,
+        isSyncing: false,
+        lastError: err?.message || 'Erro ao sincronizar Aniversariantes com o Supabase.'
+      }));
+    }
+  }, [
+    scopedClientId, matchedAccessibleClient, responsibleSm, activeSmObj,
+    birthdayBackgrounds, birthdayGroups, birthdayMessages, birthdayPeople, birthdayAuditLogs
+  ]);
+
+  // Inicializa apenas a moldura modelo padrão e mensagens base por cliente válido.
+  // Grupos de aniversariantes são 100% independentes por cliente (não replica Adultos/Adolescentes/Crianças automaticamente).
   React.useEffect(() => {
     if (!isRemoteHydrated || !hasValidSelectedClient || !scopedClientId || scopedClientId === 'novo-cliente') return;
     const hasBg = birthdayBackgrounds.some(b => b.clientProjectId === scopedClientId);
-    const hasGrp = birthdayGroups.some(g => g.clientProjectId === scopedClientId);
     const hasMsg = birthdayMessages.some(m => m.clientProjectId === scopedClientId);
 
     const sbReady = hasSupabaseCredentials();
-    let defaultBgId = birthdayBackgrounds.find(b => b.clientProjectId === scopedClientId)?.id;
     if (!hasBg) {
-      defaultBgId = `bg-init-${scopedClientId}`;
+      const defaultBgId = `bg-init-${scopedClientId}`;
       const cutout = { x: 22, y: 11, width: 56, height: 48 };
       const sampleUrl = typeof document !== 'undefined' ? createSampleTransparentFrameDataUrl() : '';
       if (sampleUrl) {
@@ -1106,7 +1242,7 @@ export default function App() {
           createdByName: 'Sistema'
         };
         setBirthdayBackgrounds(prev => (prev.some(b => b.id === newBg.id) ? prev : [...prev, newBg]));
-        if (sbReady) void syncBirthdayBackgroundToSupabase(newBg);
+        if (sbReady) void syncBirthdayItemWithAutoRetry('birthday_backgrounds', scopedClientId, () => syncBirthdayBackgroundToSupabase(newBg));
       }
     }
 
@@ -1133,26 +1269,41 @@ export default function App() {
         return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
       });
       if (sbReady) {
-        seedMessages.forEach(m => { void syncBirthdayMessageToSupabase(m); });
+        seedMessages.forEach(m => {
+          void syncBirthdayItemWithAutoRetry('birthday_messages', scopedClientId, () => syncBirthdayMessageToSupabase(m));
+        });
       }
     }
 
-    if (!hasGrp && defaultBgId) {
-      const seedGroups: BirthdayGroup[] = [
-        { id: `grp-adultos-${scopedClientId}`, clientProjectId: scopedClientId, name: 'Adultos', backgroundId: defaultBgId, createdAt: new Date().toISOString() },
-        { id: `grp-adolescentes-${scopedClientId}`, clientProjectId: scopedClientId, name: 'Adolescentes', backgroundId: defaultBgId, createdAt: new Date().toISOString() },
-        { id: `grp-criancas-${scopedClientId}`, clientProjectId: scopedClientId, name: 'Crianças', backgroundId: defaultBgId, createdAt: new Date().toISOString() }
-      ];
-      setBirthdayGroups(prev => {
-        const existingIds = new Set(prev.map(g => g.id));
-        const toAdd = seedGroups.filter(g => !existingIds.has(g.id));
-        return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
-      });
-      if (sbReady) {
-        seedGroups.forEach(g => { void syncBirthdayGroupToSupabase(g); });
+    // Remove grupos auto-semeados antigos (Adultos/Adolescentes/Crianças) apenas se nunca foram usados
+    // (0 pessoas cadastradas, sem fundos PNG personalizados e sem edição de nome)
+    if (!cleanedAutoSeededClientsRef.current.has(scopedClientId)) {
+      cleanedAutoSeededClientsRef.current.add(scopedClientId);
+      const clientGrps = birthdayGroups.filter(g => g.clientProjectId === scopedClientId);
+      const autoSeededIds = new Set([
+        `grp-adultos-${scopedClientId}`,
+        `grp-adolescentes-${scopedClientId}`,
+        `grp-criancas-${scopedClientId}`
+      ]);
+      const autoSeededNames = new Set(['Adultos', 'Adolescentes', 'Crianças']);
+      const clientPplCount = birthdayPeople.filter(p => p.clientProjectId === scopedClientId).length;
+      const hasCustomBg = birthdayBackgrounds.some(
+        b => b.clientProjectId === scopedClientId && b.id !== `bg-init-${scopedClientId}`
+      );
+      if (
+        clientGrps.length > 0 &&
+        clientPplCount === 0 &&
+        !hasCustomBg &&
+        clientGrps.every(g => autoSeededIds.has(g.id) && autoSeededNames.has(g.name))
+      ) {
+        const idsToRemove = new Set(clientGrps.map(g => g.id));
+        setBirthdayGroups(prev => prev.filter(g => !idsToRemove.has(g.id)));
+        if (sbReady) {
+          clientGrps.forEach(g => { void deleteBirthdayGroupFromSupabase(g.id); });
+        }
       }
     }
-  }, [isRemoteHydrated, hasValidSelectedClient, scopedClientId, birthdayBackgrounds, birthdayGroups, birthdayMessages]);
+  }, [isRemoteHydrated, hasValidSelectedClient, scopedClientId, birthdayBackgrounds, birthdayGroups, birthdayMessages, birthdayPeople]);
 
   // Filtered Posts for Active Client:
   // O cliente só vai enxergar os rascunhos do social media vinculado ao seu atendimento.
@@ -2367,6 +2518,7 @@ export default function App() {
             </div>
           ) : (
             <BirthdaysSection
+              key={scopedClientId}
               client={selectedClient}
               currentUserRole={currentUserRole}
               responsibleSm={responsibleSm}
@@ -2376,6 +2528,8 @@ export default function App() {
               people={clientBdayPeople}
               auditLogs={clientBdayAuditLogs}
               clientSession={birthdayClientSessions[selectedClient.id] || null}
+              dbStatus={birthdayDbStatus}
+              onRetryDbSync={handleRetryBirthdayDbSync}
               onBirthdayActivity={() => {
                 lastLocalBirthdayMutationRef.current = Date.now();
               }}
@@ -2392,12 +2546,12 @@ export default function App() {
               onSaveBackground={(bg) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
                 setBirthdayBackgrounds(prev => [bg, ...prev]);
-                if (hasSupabaseCredentials()) void syncBirthdayBackgroundToSupabase(bg);
+                void syncBirthdayItemWithAutoRetry('birthday_backgrounds', bg.clientProjectId, () => syncBirthdayBackgroundToSupabase(bg));
               }}
               onUpdateBackground={(bg) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
                 setBirthdayBackgrounds(prev => prev.map(item => (item.id === bg.id ? bg : item)));
-                if (hasSupabaseCredentials()) void syncBirthdayBackgroundToSupabase(bg);
+                void syncBirthdayItemWithAutoRetry('birthday_backgrounds', bg.clientProjectId, () => syncBirthdayBackgroundToSupabase(bg));
               }}
               onDeleteBackground={(bgId) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
@@ -2406,13 +2560,15 @@ export default function App() {
               }}
               onSaveGroup={(grp) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
-                setBirthdayGroups(prev => [...prev, grp]);
-                if (hasSupabaseCredentials()) void syncBirthdayGroupToSupabase(grp);
+                const scopedGrp: BirthdayGroup = { ...grp, clientProjectId: scopedClientId };
+                setBirthdayGroups(prev => (prev.some(item => item.id === scopedGrp.id) ? prev : [...prev, scopedGrp]));
+                void syncBirthdayItemWithAutoRetry('birthday_groups', scopedGrp.clientProjectId, () => syncBirthdayGroupToSupabase(scopedGrp));
               }}
               onUpdateGroup={(grp) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
-                setBirthdayGroups(prev => prev.map(item => (item.id === grp.id ? grp : item)));
-                if (hasSupabaseCredentials()) void syncBirthdayGroupToSupabase(grp);
+                const scopedGrp: BirthdayGroup = { ...grp, clientProjectId: grp.clientProjectId || scopedClientId };
+                setBirthdayGroups(prev => prev.map(item => (item.id === scopedGrp.id ? scopedGrp : item)));
+                void syncBirthdayItemWithAutoRetry('birthday_groups', scopedGrp.clientProjectId, () => syncBirthdayGroupToSupabase(scopedGrp));
               }}
               onDeleteGroup={(grpId) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
@@ -2422,12 +2578,12 @@ export default function App() {
               onSaveMessage={(msg) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
                 setBirthdayMessages(prev => [...prev, msg]);
-                if (hasSupabaseCredentials()) void syncBirthdayMessageToSupabase(msg);
+                void syncBirthdayItemWithAutoRetry('birthday_messages', msg.clientProjectId, () => syncBirthdayMessageToSupabase(msg));
               }}
               onUpdateMessage={(msg) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
                 setBirthdayMessages(prev => prev.map(item => (item.id === msg.id ? msg : item)));
-                if (hasSupabaseCredentials()) void syncBirthdayMessageToSupabase(msg);
+                void syncBirthdayItemWithAutoRetry('birthday_messages', msg.clientProjectId, () => syncBirthdayMessageToSupabase(msg));
               }}
               onDeleteMessage={(msgId) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
@@ -2437,12 +2593,12 @@ export default function App() {
               onSavePerson={(person) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
                 setBirthdayPeople(prev => [person, ...prev]);
-                if (hasSupabaseCredentials()) void syncBirthdayPersonToSupabase(person);
+                void syncBirthdayItemWithAutoRetry('birthday_people', person.clientProjectId, () => syncBirthdayPersonToSupabase(person));
               }}
               onUpdatePerson={(person) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
                 setBirthdayPeople(prev => prev.map(item => (item.id === person.id ? person : item)));
-                if (hasSupabaseCredentials()) void syncBirthdayPersonToSupabase(person);
+                void syncBirthdayItemWithAutoRetry('birthday_people', person.clientProjectId, () => syncBirthdayPersonToSupabase(person));
               }}
               onDeletePerson={(personId) => {
                 lastLocalBirthdayMutationRef.current = Date.now();
@@ -2458,7 +2614,7 @@ export default function App() {
                   timestamp: new Date().toISOString()
                 };
                 setBirthdayAuditLogs(prev => [fullEntry, ...prev]);
-                if (hasSupabaseCredentials()) void syncBirthdayAuditLogToSupabase(fullEntry);
+                void syncBirthdayItemWithAutoRetry('birthday_audit_logs', fullEntry.clientProjectId, () => syncBirthdayAuditLogToSupabase(fullEntry));
               }}
               onSendArtToMural={(postData) => {
                 handleCreatePost(postData);

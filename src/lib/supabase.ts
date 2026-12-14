@@ -74,14 +74,14 @@ export async function testSupabaseConnection(): Promise<{ success: boolean; mess
   }
 
   try {
-    // Tenta uma consulta simples à tabela clients ou post_comments_audit
+    // Tenta uma consulta simples à tabela clients e às tabelas de Aniversariantes
     const { error } = await client.from('clients').select('id').limit(1);
 
     if (error) {
-      if (error.code === '42P01') {
+      if (error.code === '42P01' || error.code === 'PGRST205') {
         return {
           success: false,
-          message: `Conectado ao Supabase! Porém, a tabela "clients" não existe no seu banco de dados. Execute o script SQL no Supabase Editor para criar as tabelas.`
+          message: `Conectado ao Supabase! Porém, a tabela "clients" não existe no seu banco de dados. Execute o script SQL em md/SUPABASE_EXECUCAO.sql no Supabase Editor.`
         };
       }
       return {
@@ -90,9 +90,31 @@ export async function testSupabaseConnection(): Promise<{ success: boolean; mess
       };
     }
 
+    const birthdayChecks = await Promise.all([
+      client.from('birthday_backgrounds').select('id').limit(1),
+      client.from('birthday_groups').select('id').limit(1),
+      client.from('birthday_messages').select('id').limit(1),
+      client.from('birthday_people').select('id').limit(1),
+      client.from('birthday_audit_logs').select('id').limit(1)
+    ]);
+    const tableNames = [
+      'birthday_backgrounds',
+      'birthday_groups',
+      'birthday_messages',
+      'birthday_people',
+      'birthday_audit_logs'
+    ];
+    const missingBirthdays = tableNames.filter((_, idx) => isMissingRelationError(birthdayChecks[idx]?.error));
+    if (missingBirthdays.length > 0) {
+      return {
+        success: false,
+        message: `Conectado ao Supabase, mas faltam as tabelas de Aniversariantes: ${missingBirthdays.join(', ')}. Execute o script SQL atualizado no SQL Editor do Supabase.`
+      };
+    }
+
     return {
       success: true,
-      message: `✓ Conexão estabelecida com sucesso com o Supabase! (${url})`
+      message: `✓ Conexão estabelecida com sucesso com o Supabase e tabelas de Aniversariantes ativas! (${url})`
     };
   } catch (err: any) {
     return {
@@ -1641,9 +1663,42 @@ export async function submitPublicMuralTaskToSupabase(params: {
 // MÓDULO ANIVERSARIANTES - SINCRONIZAÇÃO SUPABASE
 // ============================================================================
 
-export async function syncBirthdayBackgroundToSupabase(bg: BirthdayBackground): Promise<boolean> {
+export interface BirthdaySyncResult {
+  ok: boolean;
+  missingTable?: boolean;
+  rlsDenied?: boolean;
+  error?: string;
+  code?: string;
+}
+
+function isRlsError(error: any): boolean {
+  const msg = String(error?.message || '').toLowerCase();
+  const code = String(error?.code || '');
+  return (
+    code === '42501' ||
+    msg.includes('row-level security') ||
+    msg.includes('permission denied')
+  );
+}
+
+function buildBirthdayErrorResult(table: string, error: any): BirthdaySyncResult {
+  const missingTable = isMissingRelationError(error);
+  const rlsDenied = isRlsError(error);
+  const message = String(error?.message || 'Erro desconhecido ao gravar no Supabase');
+  const code = error?.code ? String(error.code) : undefined;
+  console.warn(`Erro ao salvar ${table} no Supabase (${code || 'sem código'}):`, message);
+  return {
+    ok: false,
+    missingTable,
+    rlsDenied,
+    error: message,
+    code
+  };
+}
+
+export async function syncBirthdayBackgroundToSupabase(bg: BirthdayBackground): Promise<BirthdaySyncResult> {
   const clientDb = getSupabaseClient();
-  if (!clientDb || !bg.id) return false;
+  if (!clientDb || !bg.id) return { ok: false, error: 'Supabase não configurado' };
   try {
     const { error } = await clientDb.from('birthday_backgrounds').upsert([{
       id: bg.id,
@@ -1658,12 +1713,10 @@ export async function syncBirthdayBackgroundToSupabase(bg: BirthdayBackground): 
       created_at: bg.createdAt || new Date().toISOString(),
       created_by_name: bg.createdByName || null
     }]);
-    if (error && !isMissingRelationError(error)) {
-      console.warn('Erro ao salvar birthday_backgrounds no Supabase:', error.message);
-    }
-    return !error;
-  } catch {
-    return false;
+    if (error) return buildBirthdayErrorResult('birthday_backgrounds', error);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha de rede ao salvar plano de fundo' };
   }
 }
 
@@ -1678,9 +1731,9 @@ export async function deleteBirthdayBackgroundFromSupabase(bgId: string): Promis
   }
 }
 
-export async function syncBirthdayGroupToSupabase(grp: BirthdayGroup): Promise<boolean> {
+export async function syncBirthdayGroupToSupabase(grp: BirthdayGroup): Promise<BirthdaySyncResult> {
   const clientDb = getSupabaseClient();
-  if (!clientDb || !grp.id) return false;
+  if (!clientDb || !grp.id) return { ok: false, error: 'Supabase não configurado' };
   try {
     const { error } = await clientDb.from('birthday_groups').upsert([{
       id: grp.id,
@@ -1690,12 +1743,10 @@ export async function syncBirthdayGroupToSupabase(grp: BirthdayGroup): Promise<b
       default_message_id: grp.defaultMessageId || null,
       created_at: grp.createdAt || new Date().toISOString()
     }]);
-    if (error && !isMissingRelationError(error)) {
-      console.warn('Erro ao salvar birthday_groups no Supabase:', error.message);
-    }
-    return !error;
-  } catch {
-    return false;
+    if (error) return buildBirthdayErrorResult('birthday_groups', error);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha de rede ao salvar grupo' };
   }
 }
 
@@ -1710,9 +1761,9 @@ export async function deleteBirthdayGroupFromSupabase(grpId: string): Promise<bo
   }
 }
 
-export async function syncBirthdayMessageToSupabase(msg: BirthdayMessage): Promise<boolean> {
+export async function syncBirthdayMessageToSupabase(msg: BirthdayMessage): Promise<BirthdaySyncResult> {
   const clientDb = getSupabaseClient();
-  if (!clientDb || !msg.id) return false;
+  if (!clientDb || !msg.id) return { ok: false, error: 'Supabase não configurado' };
   try {
     const { error } = await clientDb.from('birthday_messages').upsert([{
       id: msg.id,
@@ -1721,12 +1772,10 @@ export async function syncBirthdayMessageToSupabase(msg: BirthdayMessage): Promi
       text: msg.text,
       created_at: msg.createdAt || new Date().toISOString()
     }]);
-    if (error && !isMissingRelationError(error)) {
-      console.warn('Erro ao salvar birthday_messages no Supabase:', error.message);
-    }
-    return !error;
-  } catch {
-    return false;
+    if (error) return buildBirthdayErrorResult('birthday_messages', error);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha de rede ao salvar mensagem' };
   }
 }
 
@@ -1741,9 +1790,9 @@ export async function deleteBirthdayMessageFromSupabase(msgId: string): Promise<
   }
 }
 
-export async function syncBirthdayPersonToSupabase(person: BirthdayPerson): Promise<boolean> {
+export async function syncBirthdayPersonToSupabase(person: BirthdayPerson): Promise<BirthdaySyncResult> {
   const clientDb = getSupabaseClient();
-  if (!clientDb || !person.id) return false;
+  if (!clientDb || !person.id) return { ok: false, error: 'Supabase não configurado' };
   try {
     const { error } = await clientDb.from('birthday_people').upsert([{
       id: person.id,
@@ -1761,12 +1810,10 @@ export async function syncBirthdayPersonToSupabase(person: BirthdayPerson): Prom
       created_by_name: person.createdByName || null,
       created_by_role: person.createdByRole || null
     }]);
-    if (error && !isMissingRelationError(error)) {
-      console.warn('Erro ao salvar birthday_people no Supabase:', error.message);
-    }
-    return !error;
-  } catch {
-    return false;
+    if (error) return buildBirthdayErrorResult('birthday_people', error);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha de rede ao salvar aniversariante' };
   }
 }
 
@@ -1781,9 +1828,9 @@ export async function deleteBirthdayPersonFromSupabase(personId: string): Promis
   }
 }
 
-export async function syncBirthdayAuditLogToSupabase(entry: BirthdayAuditLog): Promise<boolean> {
+export async function syncBirthdayAuditLogToSupabase(entry: BirthdayAuditLog): Promise<BirthdaySyncResult> {
   const clientDb = getSupabaseClient();
-  if (!clientDb || !entry.id) return false;
+  if (!clientDb || !entry.id) return { ok: false, error: 'Supabase não configurado' };
   try {
     const { error } = await clientDb.from('birthday_audit_logs').upsert([{
       id: entry.id,
@@ -1797,10 +1844,81 @@ export async function syncBirthdayAuditLogToSupabase(entry: BirthdayAuditLog): P
       target_label: entry.targetLabel,
       details: entry.details || null
     }]);
-    return !error;
-  } catch {
-    return false;
+    if (error) return buildBirthdayErrorResult('birthday_audit_logs', error);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha de rede ao salvar auditoria' };
   }
+}
+
+export async function syncAllBirthdaysToSupabase(params: {
+  client?: ClientProject | null;
+  socialMedia?: SocialMediaUser | null;
+  backgrounds: BirthdayBackground[];
+  groups: BirthdayGroup[];
+  messages: BirthdayMessage[];
+  people: BirthdayPerson[];
+  auditLogs?: BirthdayAuditLog[];
+}): Promise<{
+  ok: boolean;
+  missingTables: string[];
+  rlsDenied: boolean;
+  error?: string;
+}> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb) {
+    return { ok: false, missingTables: [], rlsDenied: false, error: 'Supabase não configurado' };
+  }
+
+  // Garante primeiro que o Social Media e o Cliente pai existam no Supabase para satisfazer is_my_client() no RLS
+  if (params.socialMedia) {
+    await syncSocialMediaToSupabase(params.socialMedia);
+  }
+  if (params.client && params.client.id && params.client.id !== 'novo-cliente') {
+    await syncClientToSupabase(params.client);
+  }
+
+  const missingSet = new Set<string>();
+  let rlsDenied = false;
+  let lastError: string | undefined;
+
+  const track = (table: string, res: BirthdaySyncResult) => {
+    if (res.ok) return;
+    if (res.missingTable) missingSet.add(table);
+    if (res.rlsDenied) rlsDenied = true;
+    if (res.error) lastError = res.error;
+  };
+
+  for (const bg of params.backgrounds) {
+    track('birthday_backgrounds', await syncBirthdayBackgroundToSupabase(bg));
+    if (missingSet.has('birthday_backgrounds')) break;
+  }
+  for (const grp of params.groups) {
+    track('birthday_groups', await syncBirthdayGroupToSupabase(grp));
+    if (missingSet.has('birthday_groups')) break;
+  }
+  for (const msg of params.messages) {
+    track('birthday_messages', await syncBirthdayMessageToSupabase(msg));
+    if (missingSet.has('birthday_messages')) break;
+  }
+  for (const person of params.people) {
+    track('birthday_people', await syncBirthdayPersonToSupabase(person));
+    if (missingSet.has('birthday_people')) break;
+  }
+  if (params.auditLogs && params.auditLogs.length > 0) {
+    for (const log of params.auditLogs.slice(0, 50)) {
+      track('birthday_audit_logs', await syncBirthdayAuditLogToSupabase(log));
+      if (missingSet.has('birthday_audit_logs')) break;
+    }
+  }
+
+  const missingTables = Array.from(missingSet);
+  return {
+    ok: missingTables.length === 0 && !lastError,
+    missingTables,
+    rlsDenied,
+    error: lastError
+  };
 }
 
 export async function fetchBirthdaysFromSupabase(): Promise<{
@@ -1809,10 +1927,20 @@ export async function fetchBirthdaysFromSupabase(): Promise<{
   messages: BirthdayMessage[] | null;
   people: BirthdayPerson[] | null;
   auditLogs: BirthdayAuditLog[] | null;
+  missingTables: string[];
+  errors: string[];
 }> {
   const clientDb = getSupabaseClient();
   if (!clientDb) {
-    return { backgrounds: null, groups: null, messages: null, people: null, auditLogs: null };
+    return {
+      backgrounds: null,
+      groups: null,
+      messages: null,
+      people: null,
+      auditLogs: null,
+      missingTables: [],
+      errors: []
+    };
   }
   try {
     const [bgRes, grpRes, msgRes, pplRes, auditRes] = await Promise.all([
@@ -1822,6 +1950,22 @@ export async function fetchBirthdaysFromSupabase(): Promise<{
       clientDb.from('birthday_people').select('*'),
       clientDb.from('birthday_audit_logs').select('*').order('timestamp', { ascending: false }).limit(200)
     ]);
+
+    const missingTables: string[] = [];
+    const errors: string[] = [];
+    const checkTableErr = (tableName: string, err: any) => {
+      if (!err) return;
+      if (isMissingRelationError(err)) {
+        missingTables.push(tableName);
+      } else {
+        errors.push(`${tableName}: ${err.message || err.code || 'erro'}`);
+      }
+    };
+    checkTableErr('birthday_backgrounds', bgRes.error);
+    checkTableErr('birthday_groups', grpRes.error);
+    checkTableErr('birthday_messages', msgRes.error);
+    checkTableErr('birthday_people', pplRes.error);
+    checkTableErr('birthday_audit_logs', auditRes.error);
 
     const backgrounds: BirthdayBackground[] | null = bgRes.error
       ? null
@@ -1894,9 +2038,17 @@ export async function fetchBirthdaysFromSupabase(): Promise<{
           details: r.details || undefined
         }));
 
-    return { backgrounds, groups, messages, people, auditLogs };
-  } catch {
-    return { backgrounds: null, groups: null, messages: null, people: null, auditLogs: null };
+    return { backgrounds, groups, messages, people, auditLogs, missingTables, errors };
+  } catch (err: any) {
+    return {
+      backgrounds: null,
+      groups: null,
+      messages: null,
+      people: null,
+      auditLogs: null,
+      missingTables: [],
+      errors: [err?.message || 'Erro inesperado ao consultar Aniversariantes no Supabase']
+    };
   }
 }
 

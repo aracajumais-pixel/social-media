@@ -29,6 +29,7 @@ import {
   renderBirthdayArtToDataUrl,
 } from '../utils/birthdayCanvas';
 import { getSupabaseClient, hasSupabaseCredentials, uploadMediaToSupabase } from '../lib/supabase';
+import { FULL_SUPABASE_SECURITY_SQL } from '../lib/supabaseSecuritySql';
 import {
   Cake,
   Upload,
@@ -58,6 +59,9 @@ import {
   X,
   Search,
   Calendar,
+  Database,
+  Copy,
+  RefreshCw,
 } from 'lucide-react';
 
 const MAX_BACKGROUNDS = 10;
@@ -91,6 +95,13 @@ interface BirthdaysSectionProps {
   onRecordAudit: (entry: Omit<BirthdayAuditLog, 'id' | 'timestamp' | 'clientProjectId'>) => void;
   onSendArtToMural: (post: Omit<PostItem, 'id' | 'createdAt' | 'updatedAt' | 'comments'>) => void;
   onBirthdayActivity?: () => void;
+  dbStatus?: {
+    checked: boolean;
+    missingTables: string[];
+    lastError: string | null;
+    isSyncing: boolean;
+  };
+  onRetryDbSync?: () => Promise<void> | void;
 }
 
 type SubView = 'studio' | 'list' | 'frames' | 'messages' | 'audit';
@@ -99,11 +110,11 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
   client,
   currentUserRole,
   responsibleSm,
-  backgrounds,
-  groups,
-  messages,
-  people,
-  auditLogs,
+  backgrounds: rawBackgrounds,
+  groups: rawGroups,
+  messages: rawMessages,
+  people: rawPeople,
+  auditLogs: rawAuditLogs,
   clientSession,
   onClientLogin,
   onClientLogout,
@@ -122,11 +133,36 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
   onRecordAudit,
   onSendArtToMural,
   onBirthdayActivity,
+  dbStatus,
+  onRetryDbSync,
 }) => {
+  // Isolamento estrito por cliente: nenhum grupo, fundo, mensagem ou aniversariante de outro cliente pode vazar
+  const backgrounds = useMemo(
+    () => rawBackgrounds.filter((b) => b.clientProjectId === client.id),
+    [rawBackgrounds, client.id]
+  );
+  const groups = useMemo(
+    () => rawGroups.filter((g) => g.clientProjectId === client.id),
+    [rawGroups, client.id]
+  );
+  const messages = useMemo(
+    () => rawMessages.filter((m) => m.clientProjectId === client.id),
+    [rawMessages, client.id]
+  );
+  const people = useMemo(
+    () => rawPeople.filter((p) => p.clientProjectId === client.id),
+    [rawPeople, client.id]
+  );
+  const auditLogs = useMemo(
+    () => rawAuditLogs.filter((a) => a.clientProjectId === client.id),
+    [rawAuditLogs, client.id]
+  );
+
   const [subView, setSubView] = useState<SubView>('studio');
   const [activeGroupFilter, setActiveGroupFilter] = useState<string>('todos');
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(people[0]?.id || null);
   const [selectedElement, setSelectedElement] = useState<EditableBirthdayElementKey | null>(null);
+  const [copiedBdaySql, setCopiedBdaySql] = useState(false);
 
   // Client Login Form State (Auditoria)
   const [loginName, setLoginName] = useState(client.contactName || '');
@@ -194,6 +230,8 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupBgId, setNewGroupBgId] = useState<string>(backgrounds[0]?.id || '');
+  const [showInlineGroupCreator, setShowInlineGroupCreator] = useState(false);
+  const [inlineGroupName, setInlineGroupName] = useState('');
 
   // New Message State
   const [newMsgTitle, setNewMsgTitle] = useState('');
@@ -235,6 +273,11 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
     setEditModalPersonId(null);
     setEditingBgId(null);
     setEditingGroupId(null);
+    setListGroupFilter('todos');
+    setShowInlineGroupCreator(false);
+    setInlineGroupName('');
+    setSelectedBgGroupId(groups[0]?.id || '');
+    setListGroupId(groups[0]?.id || '');
 
     try {
       const rawDraft = sessionStorage.getItem(`social_saas_bday_studio_draft_${client.id}`);
@@ -304,13 +347,30 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
   }, [client.id, markedForCardIds]);
 
   useEffect(() => {
-    if ((!newGroupId || !groups.some((g) => g.id === newGroupId)) && groups[0]?.id) {
+    if (groups.length === 0) {
+      if (newGroupId) setNewGroupId('');
+      if (listGroupId) setListGroupId('');
+      if (selectedBgGroupId) setSelectedBgGroupId('');
+      if (activeGroupFilter !== 'todos') setActiveGroupFilter('todos');
+      if (listGroupFilter !== 'todos') setListGroupFilter('todos');
+      return;
+    }
+    if (!newGroupId || !groups.some((g) => g.id === newGroupId)) {
       setNewGroupId(groups[0].id);
     }
-    if ((!listGroupId || !groups.some((g) => g.id === listGroupId)) && groups[0]?.id) {
+    if (!listGroupId || !groups.some((g) => g.id === listGroupId)) {
       setListGroupId(groups[0].id);
     }
-  }, [groups, newGroupId, listGroupId]);
+    if (!selectedBgGroupId || !groups.some((g) => g.id === selectedBgGroupId)) {
+      setSelectedBgGroupId(groups[0].id);
+    }
+    if (activeGroupFilter !== 'todos' && !groups.some((g) => g.id === activeGroupFilter)) {
+      setActiveGroupFilter('todos');
+    }
+    if (listGroupFilter !== 'todos' && !groups.some((g) => g.id === listGroupFilter)) {
+      setListGroupFilter('todos');
+    }
+  }, [groups, newGroupId, listGroupId, selectedBgGroupId, activeGroupFilter, listGroupFilter]);
 
   useEffect(() => {
     if ((!newMessageId || !messages.some((m) => m.id === newMessageId)) && messages[0]?.id) {
@@ -323,12 +383,6 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
       setNewGroupBgId(backgrounds[0].id);
     }
   }, [backgrounds, newGroupBgId]);
-
-  useEffect(() => {
-    if ((!selectedBgGroupId || !groups.some((g) => g.id === selectedBgGroupId)) && groups[0]?.id) {
-      setSelectedBgGroupId(groups[0].id);
-    }
-  }, [groups, selectedBgGroupId]);
 
   useEffect(() => {
     if (!editModalPersonId) return;
@@ -812,6 +866,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
       if (existing) {
         const updated: BirthdayGroup = {
           ...existing,
+          clientProjectId: client.id,
           name: trimmed,
           backgroundId: chosenBg,
         };
@@ -835,7 +890,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
     if (groups.length >= MAX_GROUPS) return;
 
     const grp: BirthdayGroup = {
-      id: `grp-${Date.now()}`,
+      id: `grp-${client.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       clientProjectId: client.id,
       name: trimmed,
       backgroundId: chosenBg,
@@ -845,6 +900,8 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
     onSaveGroup(grp);
     setNewGroupName('');
     if (!newGroupId) setNewGroupId(grp.id);
+    if (!listGroupId) setListGroupId(grp.id);
+    if (!selectedBgGroupId) setSelectedBgGroupId(grp.id);
 
     onRecordAudit({
       actorName: actorIdentity.name,
@@ -853,9 +910,48 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
       action: 'Incluiu Grupo de Aniversariantes',
       targetType: 'grupo',
       targetLabel: grp.name,
-      details: bgObj ? `Plano de fundo: ${bgObj.name}` : undefined,
+      details: bgObj ? `Cliente: ${client.name} • Plano de fundo: ${bgObj.name}` : `Cliente: ${client.name}`,
     });
-    notify(`Grupo "${grp.name}" incluído (${groups.length + 1}/${MAX_GROUPS}).`);
+    notify(`Grupo "${grp.name}" incluído para ${client.name} (${groups.length + 1}/${MAX_GROUPS}).`);
+  };
+
+  const handleQuickCreateGroup = () => {
+    const trimmed = inlineGroupName.trim();
+    if (!trimmed) {
+      notify('Digite o nome do novo grupo para este cliente.');
+      return;
+    }
+    if (groups.length >= MAX_GROUPS) {
+      notify(`Limite máximo de ${MAX_GROUPS} grupos atingido para ${client.name}.`);
+      return;
+    }
+    const chosenBg = backgrounds[0]?.id || '';
+    const bgObj = backgrounds.find((b) => b.id === chosenBg);
+    const grp: BirthdayGroup = {
+      id: `grp-${client.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      clientProjectId: client.id,
+      name: trimmed,
+      backgroundId: chosenBg,
+      defaultMessageId: messages[0]?.id,
+      createdAt: new Date().toISOString(),
+    };
+    onSaveGroup(grp);
+    setListGroupId(grp.id);
+    setNewGroupId(grp.id);
+    setSelectedBgGroupId(grp.id);
+    setEditModalGroupId(grp.id);
+    setInlineGroupName('');
+    setShowInlineGroupCreator(false);
+    onRecordAudit({
+      actorName: actorIdentity.name,
+      actorEmail: actorIdentity.email,
+      actorRole: actorIdentity.role,
+      action: 'Incluiu Grupo de Aniversariantes',
+      targetType: 'grupo',
+      targetLabel: grp.name,
+      details: bgObj ? `Cliente: ${client.name} • Plano de fundo: ${bgObj.name}` : `Cliente: ${client.name}`,
+    });
+    notify(`Grupo "${grp.name}" criado exclusivamente para ${client.name}!`);
   };
 
   // ============================================================
@@ -1269,7 +1365,12 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
     const cleanName = listName.trim();
     if (!cleanName) return;
 
-    const effectiveGroupId = listGroupId || groups[0]?.id || '';
+    const effectiveGroupId = groups.some((g) => g.id === listGroupId) ? listGroupId : groups[0]?.id || '';
+    if (!effectiveGroupId) {
+      setShowInlineGroupCreator(true);
+      notify(`Crie primeiro um grupo exclusivo para ${client.name} usando "+ Criar Grupo".`);
+      return;
+    }
     const clampedDay = Math.max(1, Math.min(31, Number(listDay) || 1));
     const clampedMonth = Math.max(1, Math.min(12, Number(listMonth) || 1));
     const groupObj = groups.find((g) => g.id === effectiveGroupId);
@@ -1337,7 +1438,12 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
     const cleanName = newName.trim();
     if (!cleanName) return;
 
-    const effectiveGroupId = newGroupId || groups[0]?.id || '';
+    const effectiveGroupId = groups.some((g) => g.id === newGroupId) ? newGroupId : groups[0]?.id || '';
+    if (!effectiveGroupId) {
+      setShowInlineGroupCreator(true);
+      notify(`Crie um grupo exclusivo para ${client.name} antes de gerar a arte.`);
+      return;
+    }
     const effectiveMsgId = newMessageId || messages[0]?.id || '';
     const clampedDay = Math.max(1, Math.min(31, Number(newDay) || 1));
     const clampedMonth = Math.max(1, Math.min(12, Number(newMonth) || 1));
@@ -1472,8 +1578,17 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
 
       const a = document.createElement('a');
       a.href = dataUrl;
-      const safeName = personToExport.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      a.download = `aniversario-${safeName}-${formatBirthdayDay(personToExport.birthDay)}-${formatBirthdayMonthShort(personToExport.birthMonth)}.png`;
+      const monthStr = String(
+        Math.max(1, Math.min(12, Math.floor(Number(personToExport.birthMonth) || 1)))
+      ).padStart(2, '0');
+      const dayStr = formatBirthdayDay(personToExport.birthDay);
+      const safeName = personToExport.name
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      a.download = `${monthStr}-${dayStr}-${safeName || 'aniversariante'}.png`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -1671,6 +1786,62 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
         </div>
       </div>
 
+      {dbStatus && ((dbStatus.missingTables?.length || 0) > 0 || Boolean(dbStatus.lastError)) && (
+        <div className="bg-amber-950/60 border border-amber-500/50 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs shadow-lg">
+          <div className="flex items-start gap-2.5 text-amber-100">
+            <Database className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              {(dbStatus.missingTables?.length || 0) > 0 ? (
+                <>
+                  <strong className="block text-white font-bold">
+                    Tabelas de Aniversariantes ainda não criadas no Supabase ({dbStatus.missingTables.join(', ')})
+                  </strong>
+                  <span className="text-amber-200/90 block">
+                    Copie e execute o SQL atualizado no Supabase SQL Editor para gravar aniversariantes, grupos, mensagens e fotos na nuvem.
+                  </span>
+                </>
+              ) : (
+                <>
+                  <strong className="block text-white font-bold">
+                    Aviso ao gravar Aniversariantes no Supabase
+                  </strong>
+                  <span className="text-amber-200/90 block">{dbStatus.lastError}</span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                try {
+                  void navigator.clipboard.writeText(FULL_SUPABASE_SECURITY_SQL);
+                  setCopiedBdaySql(true);
+                  setTimeout(() => setCopiedBdaySql(false), 3000);
+                } catch {}
+              }}
+              className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black flex items-center gap-1.5 transition-all"
+            >
+              {copiedBdaySql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedBdaySql ? 'SQL Copiado!' : 'Copiar SQL do Supabase'}</span>
+            </button>
+
+            {onRetryDbSync && (
+              <button
+                type="button"
+                disabled={dbStatus.isSyncing}
+                onClick={() => void onRetryDbSync()}
+                className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-white border border-slate-600 font-bold flex items-center gap-1.5 transition-all"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${dbStatus.isSyncing ? 'animate-spin' : ''}`} />
+                <span>{dbStatus.isSyncing ? 'Gravando...' : 'Tentar Gravar Agora'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {feedbackBanner && (
         <div className="p-3.5 rounded-2xl bg-emerald-950/70 border border-emerald-500/50 text-emerald-200 text-xs font-semibold flex items-center justify-between gap-2 shadow-lg">
           <div className="flex items-center gap-2">
@@ -1687,9 +1858,9 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
       {/* SUBVIEW 1: ESTÚDIO & CADASTRO DE ANIVERSARIANTES             */}
       {/* ============================================================ */}
       {subView === 'studio' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* COLUNA ESQUERDA: Cadastro + Lista Individual */}
-          <div className="lg:col-span-5 space-y-5">
+          <div className="lg:col-span-5 xl:col-span-4 space-y-5">
             {/* Fila de Pessoas Marcadas na Lista de Aniversariantes */}
             {markedPeopleList.length > 0 && (
               <div className="bg-emerald-950/30 border border-emerald-500/35 rounded-3xl p-4 space-y-2.5">
@@ -1809,20 +1980,35 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1">Grupo (Define o Plano de Fundo) *</label>
+                    <div className="flex items-center justify-between gap-1 mb-1">
+                      <label className="block text-xs font-bold text-slate-300">Grupo *</label>
+                      <button
+                        type="button"
+                        onClick={() => setShowInlineGroupCreator((v) => !v)}
+                        className="text-[10px] font-bold text-indigo-300 hover:text-white flex items-center gap-0.5"
+                        title={`Criar grupo exclusivo para ${client.name}`}
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Novo Grupo</span>
+                      </button>
+                    </div>
                     <select
                       value={newGroupId}
                       onChange={(e) => setNewGroupId(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-indigo-500"
                     >
-                      {groups.map((g) => {
-                        const bg = backgrounds.find((b) => b.id === g.backgroundId);
-                        return (
-                          <option key={g.id} value={g.id}>
-                            {g.name} ({bg?.name || 'Sem fundo'})
-                          </option>
-                        );
-                      })}
+                      {groups.length === 0 ? (
+                        <option value="">Crie um grupo para {client.name}...</option>
+                      ) : (
+                        groups.map((g) => {
+                          const bg = backgrounds.find((b) => b.id === g.backgroundId);
+                          return (
+                            <option key={g.id} value={g.id}>
+                              {g.name} ({bg?.name || 'Sem fundo'})
+                            </option>
+                          );
+                        })
+                      )}
                     </select>
                   </div>
 
@@ -1841,6 +2027,51 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                     </select>
                   </div>
                 </div>
+
+                {(showInlineGroupCreator || groups.length === 0) && (
+                  <div className="bg-indigo-950/35 border border-indigo-500/40 rounded-2xl p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-indigo-200">
+                        Novo grupo exclusivo de {client.name}
+                      </span>
+                      {groups.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowInlineGroupCreator(false);
+                            setInlineGroupName('');
+                          }}
+                          className="text-slate-400 hover:text-white text-xs"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={inlineGroupName}
+                        onChange={(e) => setInlineGroupName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleQuickCreateGroup();
+                          }
+                        }}
+                        placeholder="Ex: Colaboradores, Diretoria, Clientes..."
+                        className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleQuickCreateGroup}
+                        disabled={!inlineGroupName.trim()}
+                        className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shrink-0"
+                      >
+                        Criar Grupo
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Upload da Foto da Pessoa */}
                 <div className="bg-slate-950 border border-dashed border-slate-700 rounded-2xl p-3.5 space-y-2.5">
@@ -2066,8 +2297,8 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
             </div>
           </div>
 
-          {/* COLUNA DIREITA: ESTÚDIO INTERATIVO (ARRRASTAR, REDIMENSIONAR PELOS PONTINHOS, GIRAR SEPARADAMENTE) */}
-          <div className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-xl space-y-5">
+          {/* COLUNA DIREITA: ESTÚDIO INTERATIVO (CARTÃO À ESQUERDA + CONTROLES E DOWNLOAD À DIREITA) */}
+          <div className="lg:col-span-7 xl:col-span-8 bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-xl space-y-4">
             {!activeBackground ? (
               <div className="p-10 text-center space-y-3">
                 <ImageIcon className="w-10 h-10 text-slate-600 mx-auto" />
@@ -2132,278 +2363,284 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                   </div>
                 </div>
 
-                {/* Palco Interativo */}
-                <BirthdayInteractiveCanvas
-                  background={activeBackground}
-                  person={activePerson}
-                  messageText={activeMessage?.text || ''}
-                  elements={activeElements}
-                  selectedElement={selectedElement}
-                  onSelectElement={setSelectedElement}
-                  onChangeElements={handleUpdateActiveElements}
-                />
+                {/* Duas Colunas: Foto/Cartão PNG à esquerda + Controles e Botões de Download à direita */}
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4 pt-2 border-t border-slate-800 items-start">
+                  {/* Coluna 1: Palco Interativo do Cartão */}
+                  <div className="md:col-span-6 flex flex-col items-center justify-start">
+                    <BirthdayInteractiveCanvas
+                      background={activeBackground}
+                      person={activePerson}
+                      messageText={activeMessage?.text || ''}
+                      elements={activeElements}
+                      selectedElement={selectedElement}
+                      onSelectElement={setSelectedElement}
+                      onChangeElements={handleUpdateActiveElements}
+                      maxWidthClassName="max-w-full"
+                    />
+                  </div>
 
-                {/* Controles Precisos do Objeto Selecionado + Ajuste Fino da Foto */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
-                  {/* Painel do Objeto Selecionado (Data / Nome / Mensagem) */}
-                  <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-extrabold text-white flex items-center gap-1.5">
-                        <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400" />
-                        <span>Objeto Selecionado</span>
-                      </span>
-                      <div className="flex items-center gap-1">
-                        {(['date', 'name', 'message'] as EditableBirthdayElementKey[]).map((k) => (
-                          <button
-                            key={k}
-                            type="button"
-                            onClick={() => setSelectedElement(k)}
-                            className={`px-2 py-0.5 rounded-lg text-[10px] font-bold transition-all ${
-                              selectedElement === k
-                                ? 'bg-indigo-600 text-white'
-                                : 'bg-slate-800 text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            {k === 'date' ? 'Data' : k === 'name' ? 'Nome' : 'Mensagem'}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {selectedElement ? (
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between text-[11px] text-slate-300">
-                          <span>Tamanho ({Math.round(activeElements[selectedElement].scale * 100)}%)</span>
-                          <input
-                            type="range"
-                            min={0.45}
-                            max={2.4}
-                            step={0.05}
-                            value={activeElements[selectedElement].scale}
-                            onChange={(e) =>
-                              handleUpdateActiveElements({
-                                ...activeElements,
-                                [selectedElement]: {
-                                  ...activeElements[selectedElement],
-                                  scale: Number(e.target.value),
-                                },
-                              })
-                            }
-                            className="w-36 accent-indigo-500"
-                          />
+                  {/* Coluna 2: Controles Precisos + Ajuste Foto + Botões de Download/Mural */}
+                  <div className="md:col-span-6 space-y-3.5">
+                    {/* Painel do Objeto Selecionado (Data / Nome / Mensagem) */}
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-xs font-extrabold text-white flex items-center gap-1.5">
+                          <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400" />
+                          <span>Objeto Selecionado</span>
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {(['date', 'name', 'message'] as EditableBirthdayElementKey[]).map((k) => (
+                            <button
+                              key={k}
+                              type="button"
+                              onClick={() => setSelectedElement(k)}
+                              className={`px-2 py-0.5 rounded-lg text-[10px] font-bold transition-all ${
+                                selectedElement === k
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'bg-slate-800 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {k === 'date' ? 'Data' : k === 'name' ? 'Nome' : 'Mensagem'}
+                            </button>
+                          ))}
                         </div>
+                      </div>
 
-                        <div className="flex items-center justify-between text-[11px] text-slate-300">
-                          <span>Rotação ({activeElements[selectedElement].rotation.toFixed(0)}°)</span>
-                          <div className="flex items-center gap-2">
+                      {selectedElement ? (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                            <span className="shrink-0">Tamanho ({Math.round(activeElements[selectedElement].scale * 100)}%)</span>
                             <input
                               type="range"
-                              min={-45}
-                              max={45}
-                              step={1}
-                              value={activeElements[selectedElement].rotation}
+                              min={0.45}
+                              max={2.4}
+                              step={0.05}
+                              value={activeElements[selectedElement].scale}
                               onChange={(e) =>
                                 handleUpdateActiveElements({
                                   ...activeElements,
                                   [selectedElement]: {
                                     ...activeElements[selectedElement],
-                                    rotation: Number(e.target.value),
+                                    scale: Number(e.target.value),
                                   },
                                 })
                               }
-                              className="w-28 accent-indigo-500"
+                              className="w-32 sm:w-36 accent-indigo-500"
                             />
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                            <span className="shrink-0">Rotação ({activeElements[selectedElement].rotation.toFixed(0)}°)</span>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="range"
+                                min={-45}
+                                max={45}
+                                step={1}
+                                value={activeElements[selectedElement].rotation}
+                                onChange={(e) =>
+                                  handleUpdateActiveElements({
+                                    ...activeElements,
+                                    [selectedElement]: {
+                                      ...activeElements[selectedElement],
+                                      rotation: Number(e.target.value),
+                                    },
+                                  })
+                                }
+                                className="w-24 sm:w-28 accent-indigo-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateActiveElements({
+                                    ...activeElements,
+                                    [selectedElement]: {
+                                      ...activeElements[selectedElement],
+                                      rotation: 0,
+                                    },
+                                  })
+                                }
+                                title="Zerar rotação"
+                                className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {selectedElement !== 'date' && (
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                              <span className="shrink-0">Largura ({Math.round(activeElements[selectedElement].widthPct)}%)</span>
+                              <input
+                                type="range"
+                                min={25}
+                                max={92}
+                                step={1}
+                                value={activeElements[selectedElement].widthPct}
+                                onChange={(e) =>
+                                  handleUpdateActiveElements({
+                                    ...activeElements,
+                                    [selectedElement]: {
+                                      ...activeElements[selectedElement],
+                                      widthPct: Number(e.target.value),
+                                    },
+                                  })
+                                }
+                                className="w-32 sm:w-36 accent-indigo-500"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-slate-500">
+                          Clique no cartão ou selecione Data, Nome ou Mensagem.
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Painel de Grupo, Mensagem & Enquadramento da Foto na Janela Transparente */}
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-xs font-extrabold text-white">Foto, Grupo & Mensagem</span>
+                        <div className="flex items-center gap-1.5">
+                          <label className="cursor-pointer px-2.5 py-1 rounded-lg bg-pink-600/25 hover:bg-pink-600/40 text-pink-200 border border-pink-500/30 text-[10px] font-bold flex items-center gap-1">
+                            {isFramingPhoto ? <Loader2 className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />}
+                            <span>{activePerson.photoUrl ? 'Trocar Foto' : 'Enviar Foto'}</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              disabled={isFramingPhoto}
+                              onClick={() => onBirthdayActivity?.()}
+                              onChange={handleActivePersonPhotoUpload}
+                              className="hidden"
+                            />
+                          </label>
+                          {activePerson.photoUrl && (
                             <button
                               type="button"
-                              onClick={() =>
-                                handleUpdateActiveElements({
-                                  ...activeElements,
-                                  [selectedElement]: {
-                                    ...activeElements[selectedElement],
-                                    rotation: 0,
-                                  },
-                                })
-                              }
-                              title="Zerar rotação"
-                              className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                              onClick={async () => {
+                                const framed = await runAiFaceFraming(activePerson.photoUrl, activeBackground);
+                                onUpdatePerson({ ...activePerson, photoTransform: framed, updatedAt: new Date().toISOString() });
+                              }}
+                              disabled={isFramingPhoto}
+                              className="px-2 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-300 text-[10px] font-bold flex items-center gap-1"
                             >
-                              <RotateCcw className="w-3 h-3" />
+                              {isFramingPhoto ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wand2 className="w-3 h-3" />}
+                              <span>Re-enquadrar IA</span>
                             </button>
-                          </div>
+                          )}
                         </div>
-
-                        {selectedElement !== 'date' && (
-                          <div className="flex items-center justify-between text-[11px] text-slate-300">
-                            <span>Largura da Caixa ({Math.round(activeElements[selectedElement].widthPct)}%)</span>
-                            <input
-                              type="range"
-                              min={25}
-                              max={92}
-                              step={1}
-                              value={activeElements[selectedElement].widthPct}
-                              onChange={(e) =>
-                                handleUpdateActiveElements({
-                                  ...activeElements,
-                                  [selectedElement]: {
-                                    ...activeElements[selectedElement],
-                                    widthPct: Number(e.target.value),
-                                  },
-                                })
-                              }
-                              className="w-36 accent-indigo-500"
-                            />
-                          </div>
-                        )}
                       </div>
-                    ) : (
-                      <p className="text-[11px] text-slate-500">
-                        Selecione Data, Nome ou Mensagem.
-                      </p>
-                    )}
-                  </div>
 
-                  {/* Painel de Grupo, Mensagem & Enquadramento da Foto na Janela Transparente */}
-                  <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <span className="text-xs font-extrabold text-white">Foto, Grupo & Mensagem</span>
-                      <div className="flex items-center gap-1.5">
-                        <label className="cursor-pointer px-2.5 py-1 rounded-lg bg-pink-600/25 hover:bg-pink-600/40 text-pink-200 border border-pink-500/30 text-[10px] font-bold flex items-center gap-1">
-                          {isFramingPhoto ? <Loader2 className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />}
-                          <span>{activePerson.photoUrl ? 'Trocar Foto' : 'Enviar Foto'}</span>
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          value={activePerson.groupId}
+                          onChange={(e) => {
+                            onUpdatePerson({ ...activePerson, groupId: e.target.value, updatedAt: new Date().toISOString() });
+                          }}
+                          className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-white"
+                        >
+                          {groups.map((g) => (
+                            <option key={g.id} value={g.id}>
+                              Grupo: {g.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        <select
+                          value={activePerson.messageId}
+                          onChange={(e) => {
+                            onUpdatePerson({ ...activePerson, messageId: e.target.value, updatedAt: new Date().toISOString() });
+                          }}
+                          className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-white"
+                        >
+                          {messages.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              Msg: {m.title}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                        <span className="shrink-0">Zoom Rosto ({Math.round((activePerson.photoTransform?.scale || 1) * 100)}%)</span>
+                        <input
+                          type="range"
+                          min={0.9}
+                          max={2.4}
+                          step={0.05}
+                          value={activePerson.photoTransform?.scale || 1}
+                          onChange={(e) =>
+                            onUpdatePerson({
+                              ...activePerson,
+                              photoTransform: { ...activePerson.photoTransform, scale: Number(e.target.value) },
+                            })
+                          }
+                          className="w-32 accent-pink-500"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-300">
+                        <label className="flex items-center justify-between gap-1">
+                          <span>H:</span>
                           <input
-                            type="file"
-                            accept="image/*"
-                            disabled={isFramingPhoto}
-                            onClick={() => onBirthdayActivity?.()}
-                            onChange={handleActivePersonPhotoUpload}
-                            className="hidden"
+                            type="range"
+                            min={-45}
+                            max={45}
+                            step={1}
+                            value={activePerson.photoTransform?.offsetX || 0}
+                            onChange={(e) =>
+                              onUpdatePerson({
+                                ...activePerson,
+                                photoTransform: { ...activePerson.photoTransform, offsetX: Number(e.target.value) },
+                              })
+                            }
+                            className="w-full accent-pink-500"
                           />
                         </label>
-                        {activePerson.photoUrl && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const framed = await runAiFaceFraming(activePerson.photoUrl, activeBackground);
-                              onUpdatePerson({ ...activePerson, photoTransform: framed, updatedAt: new Date().toISOString() });
-                            }}
-                            disabled={isFramingPhoto}
-                            className="px-2 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-300 text-[10px] font-bold flex items-center gap-1"
-                          >
-                            {isFramingPhoto ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wand2 className="w-3 h-3" />}
-                            <span>Re-enquadrar IA</span>
-                          </button>
-                        )}
+                        <label className="flex items-center justify-between gap-1">
+                          <span>V:</span>
+                          <input
+                            type="range"
+                            min={-45}
+                            max={45}
+                            step={1}
+                            value={activePerson.photoTransform?.offsetY || 0}
+                            onChange={(e) =>
+                              onUpdatePerson({
+                                ...activePerson,
+                                photoTransform: { ...activePerson.photoTransform, offsetY: Number(e.target.value) },
+                              })
+                            }
+                            className="w-full accent-pink-500"
+                          />
+                        </label>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <select
-                        value={activePerson.groupId}
-                        onChange={(e) => {
-                          onUpdatePerson({ ...activePerson, groupId: e.target.value, updatedAt: new Date().toISOString() });
-                        }}
-                        className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-white"
+                    {/* Botões Finais da Arte Individual */}
+                    <div className="flex flex-col sm:flex-row md:flex-col xl:flex-row gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadIndividualPng(activePerson)}
+                        disabled={isExporting}
+                        className="flex-1 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/20"
                       >
-                        {groups.map((g) => (
-                          <option key={g.id} value={g.id}>
-                            Grupo: {g.name}
-                          </option>
-                        ))}
-                      </select>
+                        {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                        <span>Baixar Arte PNG</span>
+                      </button>
 
-                      <select
-                        value={activePerson.messageId}
-                        onChange={(e) => {
-                          onUpdatePerson({ ...activePerson, messageId: e.target.value, updatedAt: new Date().toISOString() });
-                        }}
-                        className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-white"
+                      <button
+                        type="button"
+                        onClick={() => handlePublishArtToMural(activePerson)}
+                        disabled={isExporting}
+                        className="flex-1 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-indigo-600/20"
                       >
-                        {messages.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            Msg: {m.title}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="flex items-center justify-between text-[11px] text-slate-300">
-                      <span>Zoom Rosto ({Math.round((activePerson.photoTransform?.scale || 1) * 100)}%)</span>
-                      <input
-                        type="range"
-                        min={0.9}
-                        max={2.4}
-                        step={0.05}
-                        value={activePerson.photoTransform?.scale || 1}
-                        onChange={(e) =>
-                          onUpdatePerson({
-                            ...activePerson,
-                            photoTransform: { ...activePerson.photoTransform, scale: Number(e.target.value) },
-                          })
-                        }
-                        className="w-32 accent-pink-500"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-300">
-                      <label className="flex items-center justify-between gap-1">
-                        <span>H:</span>
-                        <input
-                          type="range"
-                          min={-45}
-                          max={45}
-                          step={1}
-                          value={activePerson.photoTransform?.offsetX || 0}
-                          onChange={(e) =>
-                            onUpdatePerson({
-                              ...activePerson,
-                              photoTransform: { ...activePerson.photoTransform, offsetX: Number(e.target.value) },
-                            })
-                          }
-                          className="w-full accent-pink-500"
-                        />
-                      </label>
-                      <label className="flex items-center justify-between gap-1">
-                        <span>V:</span>
-                        <input
-                          type="range"
-                          min={-45}
-                          max={45}
-                          step={1}
-                          value={activePerson.photoTransform?.offsetY || 0}
-                          onChange={(e) =>
-                            onUpdatePerson({
-                              ...activePerson,
-                              photoTransform: { ...activePerson.photoTransform, offsetY: Number(e.target.value) },
-                            })
-                          }
-                          className="w-full accent-pink-500"
-                        />
-                      </label>
+                        <Send className="w-4 h-4" />
+                        <span>Enviar para o Mural</span>
+                      </button>
                     </div>
                   </div>
-                </div>
-
-                {/* Botões Finais da Arte Individual */}
-                <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => handleDownloadIndividualPng(activePerson)}
-                    disabled={isExporting}
-                    className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-2 shadow-lg shadow-emerald-600/20"
-                  >
-                    {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                    <span>Baixar Arte Individual (PNG)</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handlePublishArtToMural(activePerson)}
-                    disabled={isExporting}
-                    className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-2 shadow-lg shadow-indigo-600/20"
-                  >
-                    <Send className="w-4 h-4" />
-                    <span>Enviar Arte para o Mural</span>
-                  </button>
                 </div>
               </>
             )}
@@ -2491,17 +2728,32 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
               </div>
 
               <div className="sm:col-span-2">
-                <label className="block text-[11px] font-bold text-slate-300 mb-1">Grupo *</label>
+                <div className="flex items-center justify-between gap-1 mb-1">
+                  <label className="block text-[11px] font-bold text-slate-300">Grupo *</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowInlineGroupCreator((v) => !v)}
+                    className="text-[10px] font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-0.5"
+                    title={`Criar grupo exclusivo para ${client.name}`}
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Criar</span>
+                  </button>
+                </div>
                 <select
                   value={listGroupId}
                   onChange={(e) => setListGroupId(e.target.value)}
                   className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-xs font-semibold text-white focus:outline-none focus:border-emerald-500 h-[38px]"
                 >
-                  {groups.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.name}
-                    </option>
-                  ))}
+                  {groups.length === 0 ? (
+                    <option value="">Sem grupos ainda</option>
+                  ) : (
+                    groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
 
@@ -2520,6 +2772,55 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                 </button>
               </div>
             </form>
+
+            {(showInlineGroupCreator || groups.length === 0) && (
+              <div className="bg-emerald-950/25 border border-emerald-500/40 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center gap-2.5">
+                <div className="flex-1 min-w-0">
+                  <span className="text-xs font-bold text-emerald-300 block">
+                    Criar grupo exclusivo para {client.name}
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    Cada cliente possui seus próprios grupos independentes.
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 sm:min-w-[320px]">
+                  <input
+                    type="text"
+                    value={inlineGroupName}
+                    onChange={(e) => setInlineGroupName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleQuickCreateGroup();
+                      }
+                    }}
+                    placeholder="Ex: Colaboradores, Diretoria, Clientes..."
+                    className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleQuickCreateGroup}
+                    disabled={!inlineGroupName.trim()}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shrink-0"
+                  >
+                    + Criar Grupo
+                  </button>
+                  {groups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowInlineGroupCreator(false);
+                        setInlineGroupName('');
+                      }}
+                      className="p-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white"
+                      title="Fechar"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Card: Filtros por Mês e por Grupo + Lista Selecionável */}
@@ -2823,12 +3124,12 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                 <select
                   value={selectedBgGroupId}
                   onChange={(e) => setSelectedBgGroupId(e.target.value)}
-                  disabled={backgrounds.length >= MAX_BACKGROUNDS || groups.length === 0}
+                  disabled={backgrounds.length >= MAX_BACKGROUNDS}
                   aria-label="Selecionar grupo para associar ao plano de fundo"
                   className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white font-semibold focus:outline-none focus:border-pink-500 disabled:opacity-50 cursor-pointer"
                 >
                   {groups.length === 0 ? (
-                    <option value="">Cadastre um grupo ao lado primeiro</option>
+                    <option value="">(Opcional) Vincular a um grupo depois</option>
                   ) : (
                     groups.map((grp) => (
                       <option key={grp.id} value={grp.id}>
@@ -2840,7 +3141,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
               </div>
               <label
                 className={`w-full px-4 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-all ${
-                  backgrounds.length >= MAX_BACKGROUNDS || groups.length === 0
+                  backgrounds.length >= MAX_BACKGROUNDS
                     ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
                     : 'bg-pink-600 hover:bg-pink-500 text-white cursor-pointer shadow-lg shadow-pink-600/20'
                 }`}
@@ -2852,7 +3153,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                 <input
                   type="file"
                   accept="image/png"
-                  disabled={backgrounds.length >= MAX_BACKGROUNDS || groups.length === 0 || isUploadingBg}
+                  disabled={backgrounds.length >= MAX_BACKGROUNDS || isUploadingBg}
                   onClick={() => onBirthdayActivity?.()}
                   onChange={handleUploadBackgroundPng}
                   className="hidden"
@@ -3001,15 +3302,20 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
 
           {/* Card Grupos de Aniversariantes (Limite 10) */}
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-xl space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-base font-extrabold text-white flex items-center gap-2">
-                <Users className="w-4 h-4 text-indigo-400" />
-                <span>
-                  {editingGroupId
-                    ? 'Editar Grupo de Aniversariantes'
-                    : `Grupos de Aniversariantes (${groups.length}/${MAX_GROUPS})`}
-                </span>
-              </h3>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <h3 className="text-base font-extrabold text-white flex items-center gap-2">
+                  <Users className="w-4 h-4 text-indigo-400" />
+                  <span>
+                    {editingGroupId
+                      ? 'Editar Grupo de Aniversariantes'
+                      : `Grupos de Aniversariantes (${groups.length}/${MAX_GROUPS})`}
+                  </span>
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Exclusivos de <strong className="text-slate-200">{client.name}</strong> (não compartilhados com outros clientes).
+                </p>
+              </div>
               {editingGroupId && (
                 <button
                   type="button"
@@ -3032,7 +3338,7 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                   type="text"
                   value={newGroupName}
                   onChange={(e) => setNewGroupName(e.target.value)}
-                  placeholder="Nome do grupo (Ex: Jovens)"
+                  placeholder="Nome do grupo (Ex: Colaboradores)"
                   disabled={!editingGroupId && groups.length >= MAX_GROUPS}
                   className="bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 disabled:opacity-50"
                 />
@@ -3070,7 +3376,12 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
             </form>
 
             <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1">
-              {groups.map((grp) => {
+              {groups.length === 0 ? (
+                <div className="p-6 text-center rounded-2xl bg-slate-950/60 border border-dashed border-slate-800 text-xs text-slate-400">
+                  Nenhum grupo cadastrado para <strong className="text-slate-200">{client.name}</strong>. Crie acima os grupos independentes deste cliente.
+                </div>
+              ) : (
+                groups.map((grp) => {
                 const count = people.filter((p) => p.groupId === grp.id).length;
                 const linkedBg = backgrounds.find((b) => b.id === grp.backgroundId);
                 const isEditingThisGrp = editingGroupId === grp.id;
@@ -3133,11 +3444,10 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          if (groups.length <= 1) {
-                            notify('Mantenha pelo menos 1 grupo ativo.');
-                            return;
-                          }
-                          if (window.confirm(`Excluir grupo "${grp.name}"?`)) {
+                          const confirmMsg = count > 0
+                            ? `Excluir grupo "${grp.name}"? ${count} aniversariante(s) deste grupo ficarão sem grupo até serem reatribuídos.`
+                            : `Excluir grupo "${grp.name}"?`;
+                          if (window.confirm(confirmMsg)) {
                             onDeleteGroup(grp.id);
                             if (editingGroupId === grp.id) {
                               setEditingGroupId(null);
@@ -3161,7 +3471,8 @@ export const BirthdaysSection: React.FC<BirthdaysSectionProps> = ({
                     </div>
                   </div>
                 );
-              })}
+              })
+              )}
             </div>
           </div>
         </div>
