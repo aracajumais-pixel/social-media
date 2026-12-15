@@ -33,7 +33,13 @@ export function getSupabaseClient(): SupabaseClient | null {
   }
 
   try {
-    cachedClient = createClient(url, key);
+    cachedClient = createClient(url, key, {
+      auth: {
+        detectSessionInUrl: true,
+        persistSession: true,
+        autoRefreshToken: true
+      }
+    });
     lastUrl = url;
     lastKey = key;
     return cachedClient;
@@ -41,6 +47,46 @@ export function getSupabaseClient(): SupabaseClient | null {
     console.warn('Erro ao inicializar cliente do Supabase:', err);
     return null;
   }
+}
+
+export function getAuthRedirectUrl(): string | undefined {
+  const configured = (env.VITE_PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
+  if (configured && /^https?:\/\//i.test(configured) && !/localhost|127\.0\.0\.1/i.test(configured)) {
+    return configured;
+  }
+  if (typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol)) {
+    return window.location.origin;
+  }
+  return undefined;
+}
+
+export function consumeSupabaseAuthUrlFeedback(): { errorMessage?: string } {
+  if (typeof window === 'undefined') return {};
+  try {
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const queryParams = new URLSearchParams(window.location.search);
+    const rawErr =
+      hashParams.get('error_description') ||
+      queryParams.get('error_description') ||
+      hashParams.get('error') ||
+      queryParams.get('error');
+
+    if (rawErr) {
+      const cleanUrl = `${window.location.pathname}${window.location.search.replace(/([?&])(error|error_code|error_description|code)=[^&]*/gi, '').replace(/^[?&]+$/, '')}`;
+      window.history.replaceState({}, document.title, cleanUrl || '/');
+      const lower = rawErr.toLowerCase();
+      if (lower.includes('expired') || lower.includes('invalid') || lower.includes('otp_expired')) {
+        return {
+          errorMessage:
+            'O link de confirmação expirou ou já foi utilizado. Digite seu e-mail e clique em "Reenviar e-mail de confirmação" ou tente entrar com sua senha.'
+        };
+      }
+      return { errorMessage: `Erro na confirmação por e-mail: ${rawErr}` };
+    }
+  } catch {
+    // ignore
+  }
+  return {};
 }
 
 export function hasSupabaseCredentials(): boolean {
@@ -715,7 +761,7 @@ export async function registerUser({ email, password, fullName, role }: SignUpPa
     email,
     password,
     options: {
-      emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+      emailRedirectTo: getAuthRedirectUrl(),
       data: {
         full_name: fullName,
         role: dbRole
@@ -729,6 +775,26 @@ export async function registerUser({ email, password, fullName, role }: SignUpPa
   }
 
   return data;
+}
+
+export async function resendSignupConfirmation(email: string): Promise<{ ok: boolean; error?: string }> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb) {
+    return { ok: false, error: 'Cliente do Supabase não configurado.' };
+  }
+  try {
+    const { error } = await clientDb.auth.resend({
+      type: 'signup',
+      email: email.trim().toLowerCase(),
+      options: {
+        emailRedirectTo: getAuthRedirectUrl()
+      }
+    });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Erro ao reenviar e-mail de confirmação.' };
+  }
 }
 
 /**

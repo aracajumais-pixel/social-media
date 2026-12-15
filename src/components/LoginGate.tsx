@@ -1,12 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import {
   Lock, Mail, Sparkles, ShieldCheck, ArrowRight,
-  Eye, EyeOff, AlertCircle, CheckCircle2, Loader2
+  Eye, EyeOff, AlertCircle, CheckCircle2, Loader2, RefreshCw
 } from 'lucide-react';
 import {
+  consumeSupabaseAuthUrlFeedback,
+  getAuthRedirectUrl,
   getSupabaseClient,
   hasSupabaseCredentials,
   registerUser,
+  resendSignupConfirmation,
   resolveAuthenticatedAppRole
 } from '../lib/supabase';
 import {
@@ -39,11 +42,19 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onAuthenticated }) => {
   const [showPassword, setShowPassword] = useState(false);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isResendingConfirmation, setIsResendingConfirmation] = useState(false);
+  const [pendingConfirmationEmail, setPendingConfirmationEmail] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    if (sbConfigured) return;
+    if (sbConfigured) {
+      const urlFeedback = consumeSupabaseAuthUrlFeedback();
+      if (urlFeedback.errorMessage) {
+        setErrorMsg(urlFeedback.errorMessage);
+      }
+      return;
+    }
     let active = true;
     (async () => {
       setCheckingLocalStatus(true);
@@ -103,7 +114,10 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onAuthenticated }) => {
 
       const msg = String(error?.message || '').toLowerCase();
       if (msg.includes('email not confirmed')) {
-        setErrorMsg('E-mail ainda não confirmado. Verifique sua caixa de entrada.');
+        setPendingConfirmationEmail(cleanEmail);
+        setErrorMsg(
+          'E-mail ainda não confirmado. Verifique sua caixa de entrada (ou clique abaixo para reenviar). Obs.: se o link do e-mail abriu localhost:3000, é necessário configurar a URL do site no painel do Supabase.'
+        );
         return;
       }
 
@@ -143,6 +157,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onAuthenticated }) => {
           }
 
           if (signUpData?.user) {
+            setPendingConfirmationEmail(cleanEmail);
             setSuccessMsg('Primeiro acesso registrado com sucesso! Verifique seu e-mail para confirmar e entrar.');
             setPassword('');
             return;
@@ -187,7 +202,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onAuthenticated }) => {
     setIsSubmitting(true);
     try {
       const { error } = await sb.auth.resetPasswordForEmail(cleanEmail, {
-        redirectTo: typeof window !== 'undefined' ? window.location.origin : undefined
+        redirectTo: getAuthRedirectUrl()
       });
       if (error) {
         setErrorMsg(error.message);
@@ -198,6 +213,27 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onAuthenticated }) => {
       setErrorMsg(err?.message || 'Erro ao enviar e-mail de recuperação.');
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleResendConfirmation = async () => {
+    const targetEmail = (pendingConfirmationEmail || email).trim().toLowerCase();
+    if (!targetEmail || !targetEmail.includes('@')) {
+      setErrorMsg('Informe seu e-mail acima para reenviar a confirmação.');
+      return;
+    }
+    setIsResendingConfirmation(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await resendSignupConfirmation(targetEmail);
+      if (res.ok) {
+        setSuccessMsg(`Novo e-mail de confirmação enviado para ${targetEmail}! Verifique sua caixa de entrada e spam.`);
+      } else {
+        setErrorMsg(res.error || 'Não foi possível reenviar o e-mail de confirmação.');
+      }
+    } finally {
+      setIsResendingConfirmation(false);
     }
   };
 
@@ -293,6 +329,23 @@ export const LoginGate: React.FC<LoginGateProps> = ({ onAuthenticated }) => {
                 <div className="p-3 rounded-2xl bg-emerald-950/70 border border-emerald-500/40 text-emerald-200 text-xs flex items-start gap-2">
                   <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                   <span>{successMsg}</span>
+                </div>
+              )}
+
+              {(pendingConfirmationEmail || errorMsg?.toLowerCase().includes('confirma')) && mode === 'login' && (
+                <div className="p-3 rounded-2xl bg-amber-950/50 border border-amber-500/40 text-amber-100 text-[11px] space-y-2">
+                  <p className="leading-relaxed">
+                    <strong>Dica de confirmação:</strong> se ao clicar no botão do e-mail o navegador abriu <span className="font-mono text-amber-300">localhost:3000/#access_token=...</span>, seu e-mail já foi validado pelo Supabase — volte para esta página e clique em <strong>Acessar Painel</strong>. Para o link abrir direto no site correto, adicione esta URL em <strong>Authentication → URL Configuration</strong> no painel do Supabase.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={isResendingConfirmation}
+                    onClick={handleResendConfirmation}
+                    className="w-full py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 transition-all"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isResendingConfirmation ? 'animate-spin' : ''}`} />
+                    <span>{isResendingConfirmation ? 'Reenviando...' : 'Reenviar E-mail de Confirmação'}</span>
+                  </button>
                 </div>
               )}
 

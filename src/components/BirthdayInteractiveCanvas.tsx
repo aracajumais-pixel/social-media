@@ -23,6 +23,7 @@ interface BirthdayInteractiveCanvasProps {
   onSelectElement: (key: EditableBirthdayElementKey | null) => void;
   onChangeElements: (updated: BirthdayElementSet) => void;
   readOnly?: boolean;
+  maxWidthClassName?: string;
 }
 
 type DragMode =
@@ -60,6 +61,7 @@ export const BirthdayInteractiveCanvas: React.FC<BirthdayInteractiveCanvasProps>
   onSelectElement,
   onChangeElements,
   readOnly = false,
+  maxWidthClassName = 'max-w-[480px]',
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
@@ -268,7 +270,7 @@ export const BirthdayInteractiveCanvas: React.FC<BirthdayInteractiveCanvasProps>
       <div
         ref={containerRef}
         onClick={() => !readOnly && onSelectElement(null)}
-        className="relative w-full max-w-[480px] rounded-2xl overflow-hidden bg-white shadow-2xl border border-slate-700 select-none touch-none"
+        className={`relative w-full ${maxWidthClassName} rounded-2xl overflow-hidden bg-white shadow-2xl border border-slate-700 select-none touch-none`}
         style={{ aspectRatio: `${aspectW} / ${aspectH}` }}
       >
         {/* CAMADA 1: Foto do aniversariante posicionada atrás do recorte transparente */}

@@ -288,6 +288,18 @@ export default function App() {
       return;
     }
 
+    const cleanAuthCallbackUrl = () => {
+      if (typeof window === 'undefined') return;
+      const hasAuthHash = window.location.hash.includes('access_token=') || window.location.hash.includes('type=signup') || window.location.hash.includes('type=recovery');
+      const hasAuthCode = new URLSearchParams(window.location.search).has('code');
+      if (hasAuthHash || hasAuthCode) {
+        const params = new URLSearchParams(window.location.search);
+        params.delete('code');
+        const qs = params.toString();
+        window.history.replaceState({}, document.title, `${window.location.pathname}${qs ? `?${qs}` : ''}`);
+      }
+    };
+
     let mounted = true;
     (async () => {
       try {
@@ -295,6 +307,7 @@ export default function App() {
         const sessionUser = data?.session?.user;
         if (!mounted) return;
         if (sessionUser) {
+          cleanAuthCallbackUrl();
           const resolved = await resolveAuthenticatedAppRole({
             id: sessionUser.id,
             email: sessionUser.email,
@@ -340,6 +353,7 @@ export default function App() {
         setBirthdayPeople([]);
         setBirthdayAuditLogs([]);
       } else if (event === 'SIGNED_IN' && session?.user && mounted) {
+        cleanAuthCallbackUrl();
         const sessionUser = session.user;
         // Ignora eventos SIGNED_IN repetidos de refresh/focus quando o mesmo usuário já está logado
         if (authUserRef.current?.id === sessionUser.id) {
