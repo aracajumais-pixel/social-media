@@ -4,6 +4,7 @@ import {
   BirthdayAuditLog,
   BirthdayBackground,
   BirthdayGroup,
+  BirthdayInvite,
   BirthdayMessage,
   BirthdayPerson,
   ClientProject,
@@ -27,6 +28,7 @@ export interface SharedServerState {
   birthdayMessages?: BirthdayMessage[];
   birthdayPeople?: BirthdayPerson[];
   birthdayAuditLogs?: BirthdayAuditLog[];
+  birthdayInvites?: BirthdayInvite[];
 }
 
 export interface LocalServerAuthUser {
@@ -214,5 +216,54 @@ export async function fetchLocalPublicMural(clientId: string, smId?: string): Pr
     };
   } catch {
     return null;
+  }
+}
+
+export async function openLocalBirthdayInvite(
+  token: string,
+  sessionKey: string
+): Promise<{
+  ok: boolean;
+  reason?: string;
+  error?: string;
+  invite?: BirthdayInvite;
+  client?: ClientProject;
+  socialMedia?: SocialMediaUser | null;
+  backgrounds?: BirthdayBackground[];
+  groups?: BirthdayGroup[];
+  messages?: BirthdayMessage[];
+} | null> {
+  try {
+    const res = await fetch(
+      `/api/public/birthday-invite/${encodeURIComponent(token)}?sessionKey=${encodeURIComponent(sessionKey)}`,
+      { cache: 'no-store' }
+    );
+    if (!res.ok) return null;
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function submitLocalBirthdayInviteCard(params: {
+  token: string;
+  sessionKey: string;
+  person: BirthdayPerson;
+}): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(`/api/public/birthday-invite/${encodeURIComponent(params.token)}/submit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionKey: params.sessionKey,
+        person: params.person,
+      }),
+    });
+    const data = await res.json();
+    return { ok: Boolean(data?.ok), error: data?.error };
+  } catch {
+    return { ok: false, error: 'Servidor indisponível.' };
   }
 }

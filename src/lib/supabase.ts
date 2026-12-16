@@ -2,7 +2,7 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
   ClientProject, PostItem, UserRole, SupabaseUserRole, UserProfile,
   BillingReceipt, ApprovalRecord, ClientTask, TaskStatus, SocialMediaUser, InspirationFile,
-  BirthdayBackground, BirthdayGroup, BirthdayMessage, BirthdayPerson, BirthdayAuditLog
+  BirthdayBackground, BirthdayGroup, BirthdayMessage, BirthdayPerson, BirthdayAuditLog, BirthdayInvite
 } from '../types';
 
 const env = (import.meta as unknown as { env?: Record<string, string> }).env || {};
@@ -2117,6 +2117,202 @@ export async function fetchBirthdaysFromSupabase(): Promise<{
     };
   }
 }
+
+export async function syncBirthdayInviteToSupabase(invite: BirthdayInvite): Promise<BirthdaySyncResult> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !invite.id) return { ok: false, error: 'Supabase não configurado' };
+  try {
+    const { error } = await clientDb.from('birthday_invites').upsert([{
+      id: invite.id,
+      token: invite.token,
+      client_project_id: invite.clientProjectId,
+      invited_name: invite.invitedName || null,
+      invited_phone: invite.invitedPhone || null,
+      default_group_id: invite.defaultGroupId || null,
+      created_by_name: invite.createdByName || null,
+      created_by_role: invite.createdByRole || null,
+      created_at: invite.createdAt || new Date().toISOString(),
+      expires_at: invite.expiresAt || null,
+      status: invite.status || 'ativo',
+      session_key: invite.sessionKey || null,
+      used_at: invite.usedAt || null,
+      submitted_person_id: invite.submittedPersonId || null,
+      submitted_person_name: invite.submittedPersonName || null
+    }]);
+    if (error) return buildBirthdayErrorResult('birthday_invites', error);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha de rede ao salvar convite único' };
+  }
+}
+
+export async function revokeBirthdayInviteInSupabase(inviteId: string): Promise<boolean> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !inviteId) return false;
+  try {
+    const { error } = await clientDb
+      .from('birthday_invites')
+      .update({ status: 'revogado' })
+      .eq('id', inviteId);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchBirthdayInvitesFromSupabase(): Promise<{
+  invites: BirthdayInvite[] | null;
+  missingTable: boolean;
+  error?: string;
+}> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb) return { invites: null, missingTable: false };
+  try {
+    const { data, error } = await clientDb
+      .from('birthday_invites')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (error) {
+      return {
+        invites: null,
+        missingTable: isMissingRelationError(error),
+        error: error.message
+      };
+    }
+    return {
+      missingTable: false,
+      invites: (data || []).map((r: any) => ({
+        id: r.id,
+        token: r.token,
+        clientProjectId: r.client_project_id || '',
+        invitedName: r.invited_name || undefined,
+        invitedPhone: r.invited_phone || undefined,
+        defaultGroupId: r.default_group_id || undefined,
+        createdByName: r.created_by_name || undefined,
+        createdByRole: (r.created_by_role as UserRole) || undefined,
+        createdAt: r.created_at || new Date().toISOString(),
+        expiresAt: r.expires_at || '',
+        status: (r.status as BirthdayInvite['status']) || 'ativo',
+        sessionKey: r.session_key || undefined,
+        usedAt: r.used_at || undefined,
+        submittedPersonId: r.submitted_person_id || undefined,
+        submittedPersonName: r.submitted_person_name || undefined
+      }))
+    };
+  } catch (err: any) {
+    return { invites: null, missingTable: false, error: err?.message };
+  }
+}
+
+export async function openBirthdayInviteInSupabase(
+  token: string,
+  sessionKey: string
+): Promise<{
+  ok: boolean;
+  reason?: string;
+  error?: string;
+  missingRpc?: boolean;
+  invite?: BirthdayInvite;
+  client?: ClientProject;
+  socialMedia?: SocialMediaUser | null;
+  backgrounds?: BirthdayBackground[];
+  groups?: BirthdayGroup[];
+  messages?: BirthdayMessage[];
+}> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !token) return { ok: false, missingRpc: true };
+  try {
+    const { data, error } = await clientDb.rpc('open_birthday_invite', {
+      p_token: token,
+      p_session_key: sessionKey
+    });
+    if (error) {
+      const msg = String(error.message || '').toLowerCase();
+      const missingRpc =
+        isMissingRelationError(error) ||
+        msg.includes('could not find the function') ||
+        String(error.code || '') === '42883' ||
+        String(error.code || '') === 'PGRST202';
+      return { ok: false, missingRpc, error: error.message };
+    }
+    const payload = data as any;
+    if (!payload || !payload.ok) {
+      return {
+        ok: false,
+        reason: payload?.reason || 'used',
+        error: payload?.error || 'Este convite de uso único não está mais disponível.'
+      };
+    }
+    return {
+      ok: true,
+      invite: payload.invite,
+      client: payload.client
+        ? {
+            id: payload.client.id,
+            name: payload.client.name || 'Cliente',
+            companyName: payload.client.name || '',
+            cnpj: '',
+            address: '',
+            contactName: payload.client.name || '',
+            whatsappNumber: '',
+            email: '',
+            pricePerPost: 0,
+            metricsAccess: 'cliente',
+            logoUrl: payload.client.logoUrl || '',
+            activeSocialNetworks: ['instagram', 'facebook']
+          }
+        : undefined,
+      socialMedia: payload.socialMedia || null,
+      backgrounds: Array.isArray(payload.backgrounds) ? payload.backgrounds : [],
+      groups: Array.isArray(payload.groups) ? payload.groups : [],
+      messages: Array.isArray(payload.messages) ? payload.messages : []
+    };
+  } catch (err: any) {
+    return { ok: false, missingRpc: true, error: err?.message };
+  }
+}
+
+export async function submitBirthdayInviteCardInSupabase(params: {
+  token: string;
+  sessionKey: string;
+  person: BirthdayPerson;
+}): Promise<{ ok: boolean; error?: string; missingRpc?: boolean }> {
+  const clientDb = getSupabaseClient();
+  if (!clientDb || !params.token) return { ok: false, missingRpc: true };
+  try {
+    const { data, error } = await clientDb.rpc('submit_birthday_invite_card', {
+      p_token: params.token,
+      p_session_key: params.sessionKey,
+      p_person_id: params.person.id,
+      p_name: params.person.name,
+      p_birth_day: params.person.birthDay,
+      p_birth_month: params.person.birthMonth,
+      p_group_id: params.person.groupId,
+      p_message_id: params.person.messageId || '',
+      p_photo_url: params.person.photoUrl || '',
+      p_photo_transform: params.person.photoTransform || { scale: 1.1, offsetX: 0, offsetY: 0 },
+      p_element_overrides: params.person.elementOverrides || null
+    });
+    if (error) {
+      const msg = String(error.message || '').toLowerCase();
+      const missingRpc =
+        isMissingRelationError(error) ||
+        msg.includes('could not find the function') ||
+        String(error.code || '') === '42883' ||
+        String(error.code || '') === 'PGRST202';
+      return { ok: false, missingRpc, error: error.message };
+    }
+    const payload = data as any;
+    if (!payload?.ok) {
+      return { ok: false, error: payload?.error || 'Não foi possível salvar o cartão.' };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, missingRpc: true, error: err?.message };
+  }
+}
+
 
 
 

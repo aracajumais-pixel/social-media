@@ -935,6 +935,174 @@ async function startServer() {
     }
   });
 
+  app.get('/api/public/birthday-invite/:token', async (req, res) => {
+    try {
+      const token = decodeURIComponent(String(req.params.token || '')).trim();
+      const sessionKey = String(req.query?.sessionKey || '').trim();
+      if (!token) {
+        return res.json({ ok: false, reason: 'not_found', error: 'Convite inválido.' });
+      }
+      let responsePayload: Record<string, any> = {
+        ok: false,
+        reason: 'not_found',
+        error: 'Convite de uso único não encontrado.'
+      };
+      stateWriteQueue = stateWriteQueue.then(async () => {
+        const current = await readSharedState();
+        const invitesArr: any[] = Array.isArray(current?.birthdayInvites) ? [...current.birthdayInvites] : [];
+        const idx = invitesArr.findIndex((i) => String(i?.token || '').trim() === token);
+        if (idx === -1) return;
+
+        const inv = { ...invitesArr[idx] };
+        if (inv.status === 'revogado') {
+          responsePayload = { ok: false, reason: 'revoked', error: 'Este convite foi revogado.' };
+          return;
+        }
+        if (inv.expiresAt && new Date(inv.expiresAt).getTime() < Date.now()) {
+          responsePayload = { ok: false, reason: 'expired', error: 'Este convite expirou.' };
+          return;
+        }
+        if (inv.submittedPersonId) {
+          responsePayload = { ok: false, reason: 'used', error: 'Este link de uso único já foi utilizado.' };
+          return;
+        }
+        if (inv.status === 'usado') {
+          if (!sessionKey || String(inv.sessionKey || '') !== sessionKey) {
+            responsePayload = { ok: false, reason: 'used', error: 'Este link de uso único já foi aberto e utilizado.' };
+            return;
+          }
+        } else {
+          inv.status = 'usado';
+          inv.usedAt = new Date().toISOString();
+          if (sessionKey) inv.sessionKey = sessionKey;
+          invitesArr[idx] = inv;
+          await fs.mkdir(DATA_DIR, { recursive: true });
+          const nextState = { ...current, birthdayInvites: invitesArr, _updatedAt: new Date().toISOString() };
+          const tmpFile = `${STATE_FILE}.tmp`;
+          await fs.writeFile(tmpFile, JSON.stringify(nextState), 'utf8');
+          await fs.rename(tmpFile, STATE_FILE);
+        }
+
+        const clientsArr: any[] = Array.isArray(current?.clients) ? current.clients : [];
+        const client = clientsArr.find((c) => c?.id === inv.clientProjectId);
+        if (!client) {
+          responsePayload = { ok: false, reason: 'not_found', error: 'Cliente do convite não encontrado.' };
+          return;
+        }
+        const smArr: any[] = Array.isArray(current?.socialMedias) ? current.socialMedias : [];
+        const sm = smArr.find((s) => s?.id === client.assignedSocialMediaId) || null;
+        const backgrounds = (Array.isArray(current?.birthdayBackgrounds) ? current.birthdayBackgrounds : []).filter(
+          (b: any) => b?.clientProjectId === client.id
+        );
+        const groups = (Array.isArray(current?.birthdayGroups) ? current.birthdayGroups : []).filter(
+          (g: any) => g?.clientProjectId === client.id
+        );
+        const messages = (Array.isArray(current?.birthdayMessages) ? current.birthdayMessages : []).filter(
+          (m: any) => m?.clientProjectId === client.id
+        );
+
+        responsePayload = {
+          ok: true,
+          invite: inv,
+          client: {
+            id: client.id,
+            name: client.name,
+            logoUrl: client.logoUrl || '',
+            activeSocialNetworks: client.activeSocialNetworks || ['instagram', 'facebook'],
+          },
+          socialMedia: sm ? { id: sm.id, name: sm.name, socialProfile: sm.socialProfile } : null,
+          backgrounds,
+          groups,
+          messages,
+        };
+      });
+      await stateWriteQueue;
+      return res.json(responsePayload);
+    } catch {
+      return res.json({ ok: false, error: 'Erro ao validar convite.' });
+    }
+  });
+
+  app.post('/api/public/birthday-invite/:token/submit', async (req, res) => {
+    try {
+      const token = decodeURIComponent(String(req.params.token || '')).trim();
+      const { sessionKey, person } = req.body || {};
+      if (!token || !person?.id || !person?.name) {
+        return res.status(400).json({ ok: false, error: 'Dados incompletos.' });
+      }
+      let result: Record<string, any> = { ok: false, error: 'Convite não encontrado.' };
+      stateWriteQueue = stateWriteQueue.then(async () => {
+        const current = await readSharedState();
+        const invitesArr: any[] = Array.isArray(current?.birthdayInvites) ? [...current.birthdayInvites] : [];
+        const idx = invitesArr.findIndex((i) => String(i?.token || '').trim() === token);
+        if (idx === -1) return;
+
+        const inv = { ...invitesArr[idx] };
+        if (inv.status === 'revogado') {
+          result = { ok: false, error: 'Este convite foi revogado.' };
+          return;
+        }
+        if (inv.expiresAt && new Date(inv.expiresAt).getTime() < Date.now()) {
+          result = { ok: false, error: 'Este convite expirou.' };
+          return;
+        }
+        if (inv.submittedPersonId) {
+          result = { ok: false, error: 'Este convite de uso único já foi utilizado.' };
+          return;
+        }
+        if (inv.status === 'usado' && (!sessionKey || String(inv.sessionKey || '') !== String(sessionKey))) {
+          result = { ok: false, error: 'Este convite de uso único já foi aberto em outra sessão.' };
+          return;
+        }
+
+        const cleanPerson = {
+          ...person,
+          clientProjectId: inv.clientProjectId,
+          createdAt: person.createdAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          createdByName: person.name,
+          createdByRole: 'cliente',
+        };
+        const peopleArr: any[] = Array.isArray(current?.birthdayPeople) ? [...current.birthdayPeople] : [];
+        const auditArr: any[] = Array.isArray(current?.birthdayAuditLogs) ? [...current.birthdayAuditLogs] : [];
+        auditArr.unshift({
+          id: `audit-inv-${Date.now()}`,
+          clientProjectId: inv.clientProjectId,
+          timestamp: new Date().toISOString(),
+          actorName: person.name,
+          actorRole: 'cliente',
+          action: 'Criou Card via Convite Único WhatsApp',
+          targetType: 'convite_unico',
+          targetLabel: person.name,
+          details: `Convite emitido por ${inv.createdByName || 'Equipe'}`,
+        });
+
+        inv.status = 'usado';
+        inv.usedAt = inv.usedAt || new Date().toISOString();
+        inv.submittedPersonId = cleanPerson.id;
+        inv.submittedPersonName = cleanPerson.name;
+        invitesArr[idx] = inv;
+
+        await fs.mkdir(DATA_DIR, { recursive: true });
+        const nextState = {
+          ...current,
+          birthdayPeople: [cleanPerson, ...peopleArr],
+          birthdayAuditLogs: auditArr,
+          birthdayInvites: invitesArr,
+          _updatedAt: new Date().toISOString(),
+        };
+        const tmpFile = `${STATE_FILE}.tmp`;
+        await fs.writeFile(tmpFile, JSON.stringify(nextState), 'utf8');
+        await fs.rename(tmpFile, STATE_FILE);
+        result = { ok: true, personId: cleanPerson.id };
+      });
+      await stateWriteQueue;
+      return res.json(result);
+    } catch {
+      return res.status(500).json({ ok: false, error: 'Erro ao salvar card do convite.' });
+    }
+  });
+
   function resolveCallerSmIds(state: Record<string, any>, verified: { sub: string; email: string }): Set<string> {
     const ids = new Set<string>([verified.sub]);
     const cleanEmail = verified.email.trim().toLowerCase();
@@ -1003,6 +1171,7 @@ async function startServer() {
             birthdayMessages: byClient(state?.birthdayMessages),
             birthdayPeople: byClient(state?.birthdayPeople),
             birthdayAuditLogs: byClient(state?.birthdayAuditLogs),
+            birthdayInvites: byClient(state?.birthdayInvites),
           },
         });
       }
@@ -1047,6 +1216,7 @@ async function startServer() {
           birthdayMessages: byClient(state?.birthdayMessages),
           birthdayPeople: byClient(state?.birthdayPeople),
           birthdayAuditLogs: byClient(state?.birthdayAuditLogs),
+          birthdayInvites: byClient(state?.birthdayInvites),
         },
       });
     } catch (err) {
@@ -1078,6 +1248,7 @@ async function startServer() {
         'birthdayMessages',
         'birthdayPeople',
         'birthdayAuditLogs',
+        'birthdayInvites',
       ]);
 
       if (verified.role === 'gestor') {
@@ -1199,6 +1370,7 @@ async function startServer() {
         mergeClientScopedArray('birthdayMessages');
         mergeClientScopedArray('birthdayPeople');
         mergeClientScopedArray('birthdayAuditLogs');
+        mergeClientScopedArray('birthdayInvites');
 
         nextState._updatedAt = new Date().toISOString();
         const tmpFile = `${STATE_FILE}.tmp`;

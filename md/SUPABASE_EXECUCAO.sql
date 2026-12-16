@@ -281,6 +281,24 @@ CREATE TABLE IF NOT EXISTS public.birthday_audit_logs (
   details TEXT
 );
 
+CREATE TABLE IF NOT EXISTS public.birthday_invites (
+  id TEXT PRIMARY KEY,
+  token TEXT UNIQUE NOT NULL,
+  client_project_id TEXT NOT NULL,
+  invited_name TEXT,
+  invited_phone TEXT,
+  default_group_id TEXT,
+  created_by_name TEXT,
+  created_by_role TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  expires_at TIMESTAMPTZ,
+  status TEXT NOT NULL DEFAULT 'ativo' CHECK (status IN ('ativo', 'usado', 'revogado')),
+  session_key TEXT,
+  used_at TIMESTAMPTZ,
+  submitted_person_id TEXT,
+  submitted_person_name TEXT
+);
+
 -- ============================================================================
 -- 9. FUNÇÕES AUXILIARES DE SEGURANÇA E TRIGGER DE PERFIL
 -- ============================================================================
@@ -481,6 +499,7 @@ ALTER TABLE public.birthday_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.birthday_messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.birthday_people ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.birthday_audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.birthday_invites ENABLE ROW LEVEL SECURITY;
 
 -- Remove políticas permissivas antigas ("USING (true)")
 DROP POLICY IF EXISTS "Permitir acesso total clientes" ON public.clients;
@@ -634,12 +653,19 @@ CREATE POLICY "Birthday audit acesso por vinculo" ON public.birthday_audit_logs
   USING (public.is_my_client(client_project_id))
   WITH CHECK (public.is_my_client(client_project_id));
 
+DROP POLICY IF EXISTS "Birthday invites acesso por vinculo" ON public.birthday_invites;
+CREATE POLICY "Birthday invites acesso por vinculo" ON public.birthday_invites
+  FOR ALL TO authenticated
+  USING (public.is_my_client(client_project_id))
+  WITH CHECK (public.is_my_client(client_project_id));
+
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.birthday_backgrounds,
   public.birthday_groups,
   public.birthday_messages,
   public.birthday_people,
-  public.birthday_audit_logs
+  public.birthday_audit_logs,
+  public.birthday_invites
 TO authenticated;
 
 -- Bucket público 'media' no Supabase Storage para armazenar fotos de aniversariantes, molduras PNG e posts
@@ -1050,17 +1076,249 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.open_birthday_invite(
+  p_token TEXT,
+  p_session_key TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_inv public.birthday_invites%ROWTYPE;
+  v_client public.clients%ROWTYPE;
+  v_sm public.social_medias%ROWTYPE;
+  v_backgrounds JSONB;
+  v_groups JSONB;
+  v_messages JSONB;
+  v_session TEXT := nullif(trim(coalesce(p_session_key, '')), '');
+BEGIN
+  SELECT * INTO v_inv
+  FROM public.birthday_invites
+  WHERE token = trim(coalesce(p_token, ''))
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'not_found', 'error', 'Convite de uso único não encontrado.');
+  END IF;
+
+  IF v_inv.status = 'revogado' THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'revoked', 'error', 'Este convite foi revogado.');
+  END IF;
+
+  IF v_inv.expires_at IS NOT NULL AND v_inv.expires_at < NOW() THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'expired', 'error', 'Este convite expirou.');
+  END IF;
+
+  IF v_inv.submitted_person_id IS NOT NULL THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'used', 'error', 'Este link de uso único já foi utilizado.');
+  END IF;
+
+  IF v_inv.status = 'usado' THEN
+    IF v_session IS NULL OR coalesce(v_inv.session_key, '') <> v_session THEN
+      RETURN jsonb_build_object('ok', false, 'reason', 'used', 'error', 'Este link de uso único já foi aberto e utilizado.');
+    END IF;
+  ELSE
+    UPDATE public.birthday_invites
+    SET status = 'usado',
+        used_at = NOW(),
+        session_key = coalesce(v_session, session_key)
+    WHERE id = v_inv.id;
+    v_inv.status := 'usado';
+    v_inv.used_at := NOW();
+  END IF;
+
+  SELECT * INTO v_client FROM public.clients WHERE id = v_inv.client_project_id LIMIT 1;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'not_found', 'error', 'Cliente vinculado ao convite não encontrado.');
+  END IF;
+
+  IF v_client.assigned_social_media_id IS NOT NULL THEN
+    SELECT * INTO v_sm FROM public.social_medias WHERE id = v_client.assigned_social_media_id LIMIT 1;
+  END IF;
+
+  SELECT coalesce(jsonb_agg(jsonb_build_object(
+    'id', b.id,
+    'clientProjectId', b.client_project_id,
+    'name', b.name,
+    'imageUrl', b.image_url,
+    'width', b.width,
+    'height', b.height,
+    'cutoutRect', b.cutout_rect,
+    'defaultElements', b.default_elements,
+    'aiAnalysisNotes', b.ai_analysis_notes,
+    'createdAt', b.created_at,
+    'createdByName', b.created_by_name
+  ) ORDER BY b.created_at ASC), '[]'::jsonb)
+  INTO v_backgrounds
+  FROM public.birthday_backgrounds b
+  WHERE b.client_project_id = v_inv.client_project_id;
+
+  SELECT coalesce(jsonb_agg(jsonb_build_object(
+    'id', g.id,
+    'clientProjectId', g.client_project_id,
+    'name', g.name,
+    'backgroundId', g.background_id,
+    'defaultMessageId', g.default_message_id,
+    'createdAt', g.created_at
+  ) ORDER BY g.created_at ASC), '[]'::jsonb)
+  INTO v_groups
+  FROM public.birthday_groups g
+  WHERE g.client_project_id = v_inv.client_project_id;
+
+  SELECT coalesce(jsonb_agg(jsonb_build_object(
+    'id', m.id,
+    'clientProjectId', m.client_project_id,
+    'title', m.title,
+    'text', m.text,
+    'createdAt', m.created_at
+  ) ORDER BY m.created_at ASC), '[]'::jsonb)
+  INTO v_messages
+  FROM public.birthday_messages m
+  WHERE m.client_project_id = v_inv.client_project_id;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'invite', jsonb_build_object(
+      'id', v_inv.id,
+      'token', v_inv.token,
+      'clientProjectId', v_inv.client_project_id,
+      'invitedName', v_inv.invited_name,
+      'defaultGroupId', v_inv.default_group_id,
+      'createdByName', v_inv.created_by_name,
+      'createdAt', v_inv.created_at,
+      'expiresAt', v_inv.expires_at,
+      'status', v_inv.status
+    ),
+    'client', jsonb_build_object(
+      'id', v_client.id,
+      'name', v_client.name,
+      'logoUrl', v_client.logo_url
+    ),
+    'socialMedia', CASE WHEN v_sm.id IS NOT NULL THEN jsonb_build_object(
+      'id', v_sm.id,
+      'name', v_sm.name,
+      'socialProfile', v_sm.social_profile
+    ) ELSE NULL END,
+    'backgrounds', v_backgrounds,
+    'groups', v_groups,
+    'messages', v_messages
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.submit_birthday_invite_card(
+  p_token TEXT,
+  p_session_key TEXT,
+  p_person_id TEXT,
+  p_name TEXT,
+  p_birth_day INTEGER,
+  p_birth_month INTEGER,
+  p_group_id TEXT,
+  p_message_id TEXT,
+  p_photo_url TEXT,
+  p_photo_transform JSONB,
+  p_element_overrides JSONB DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_inv public.birthday_invites%ROWTYPE;
+  v_session TEXT := nullif(trim(coalesce(p_session_key, '')), '');
+  v_clean_name TEXT := coalesce(nullif(trim(p_name), ''), 'Aniversariante');
+BEGIN
+  SELECT * INTO v_inv
+  FROM public.birthday_invites
+  WHERE token = trim(coalesce(p_token, ''))
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Convite não encontrado.');
+  END IF;
+
+  IF v_inv.status = 'revogado' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Este convite foi revogado.');
+  END IF;
+
+  IF v_inv.expires_at IS NOT NULL AND v_inv.expires_at < NOW() THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Este convite expirou.');
+  END IF;
+
+  IF v_inv.submitted_person_id IS NOT NULL THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Este convite de uso único já foi utilizado.');
+  END IF;
+
+  IF v_inv.status = 'usado' AND (v_session IS NULL OR coalesce(v_inv.session_key, '') <> v_session) THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Este convite de uso único já foi aberto em outra sessão.');
+  END IF;
+
+  INSERT INTO public.birthday_people (
+    id, client_project_id, name, birth_day, birth_month, group_id, message_id,
+    photo_url, photo_transform, element_overrides, created_at, updated_at,
+    created_by_name, created_by_role
+  ) VALUES (
+    trim(p_person_id),
+    v_inv.client_project_id,
+    v_clean_name,
+    greatest(1, least(31, coalesce(p_birth_day, 1))),
+    greatest(1, least(12, coalesce(p_birth_month, 1))),
+    coalesce(p_group_id, ''),
+    nullif(trim(coalesce(p_message_id, '')), ''),
+    coalesce(p_photo_url, ''),
+    coalesce(p_photo_transform, '{"scale":1.1,"offsetX":0,"offsetY":0}'::jsonb),
+    p_element_overrides,
+    NOW(),
+    NOW(),
+    v_clean_name,
+    'cliente'
+  )
+  ON CONFLICT (id) DO NOTHING;
+
+  INSERT INTO public.birthday_audit_logs (
+    id, client_project_id, timestamp, actor_name, actor_role, action, target_type, target_label, details
+  ) VALUES (
+    'audit-inv-' || extract(epoch from NOW())::bigint::text,
+    v_inv.client_project_id,
+    NOW(),
+    v_clean_name,
+    'cliente',
+    'Criou Card via Convite Único WhatsApp',
+    'convite_unico',
+    v_clean_name,
+    'Convite emitido por ' || coalesce(v_inv.created_by_name, 'Equipe')
+  )
+  ON CONFLICT (id) DO NOTHING;
+
+  UPDATE public.birthday_invites
+  SET status = 'usado',
+      used_at = coalesce(used_at, NOW()),
+      submitted_person_id = trim(p_person_id),
+      submitted_person_name = v_clean_name
+  WHERE id = v_inv.id;
+
+  RETURN jsonb_build_object('ok', true, 'personId', trim(p_person_id));
+END;
+$$;
+
 REVOKE ALL ON FUNCTION public.get_og_preview_data(TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.get_public_approval_post(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.submit_public_approval_action(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.get_public_client_mural(TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.submit_public_mural_task(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.open_birthday_invite(TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.submit_birthday_invite_card(TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, TEXT, TEXT, TEXT, JSONB, JSONB) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.get_og_preview_data(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.get_public_approval_post(TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_public_approval_action(TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.get_public_client_mural(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_public_mural_task(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.open_birthday_invite(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_birthday_invite_card(TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, TEXT, TEXT, TEXT, JSONB, JSONB) TO anon, authenticated;
 
 -- Dica: Para promover seu usuário existente a Gestor (DEVWEBAPP) manualmente, rode:
 -- INSERT INTO public.profiles (id, email, full_name, role)

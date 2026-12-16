@@ -384,7 +384,7 @@ export interface BirthdayAuditLog {
   actorEmail?: string;
   actorRole: UserRole;
   action: string;
-  targetType: 'aniversariante' | 'plano_de_fundo' | 'grupo' | 'mensagem' | 'arte_exportada' | 'login_cliente';
+  targetType: 'aniversariante' | 'plano_de_fundo' | 'grupo' | 'mensagem' | 'arte_exportada' | 'login_cliente' | 'convite_unico';
   targetLabel: string;
   timestamp: string;
   details?: string;
@@ -396,5 +396,23 @@ export interface BirthdayClientAuthSession {
   email: string;
   authenticatedAt: string;
   method: 'supabase' | 'audit_login';
+}
+
+export interface BirthdayInvite {
+  id: string;
+  token: string;
+  clientProjectId: string;
+  invitedName?: string;
+  invitedPhone?: string;
+  defaultGroupId?: string;
+  createdByName?: string;
+  createdByRole?: UserRole;
+  createdAt: string;
+  expiresAt: string;
+  status: 'ativo' | 'usado' | 'revogado';
+  sessionKey?: string;
+  usedAt?: string;
+  submittedPersonId?: string;
+  submittedPersonName?: string;
 }
 

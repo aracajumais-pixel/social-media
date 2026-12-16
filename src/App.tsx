@@ -8,7 +8,7 @@ import {
   ClientProject, PostItem, InspirationFile, BillingReceipt, 
   UserRole, PostStatus, WhatsAppNotificationPayload, SocialMediaUser, SaaSPaymentProof, SocialNetwork,
   ClientTask, TaskStatus, Comment, ApprovalRecord,
-  BirthdayBackground, BirthdayGroup, BirthdayMessage, BirthdayPerson, BirthdayAuditLog, BirthdayClientAuthSession
+  BirthdayBackground, BirthdayGroup, BirthdayMessage, BirthdayPerson, BirthdayAuditLog, BirthdayClientAuthSession, BirthdayInvite
 } from './types';
 
 import { Header } from './components/Header';
@@ -29,6 +29,7 @@ import { ApprovalPublicModal } from './components/ApprovalPublicModal';
 import { ClientTasksSection } from './components/ClientTasksSection';
 import { ClientDetailsCardModal } from './components/ClientDetailsCardModal';
 import { BirthdaysSection } from './components/BirthdaysSection';
+import { BirthdayInviteGuestView } from './components/BirthdayInviteGuestView';
 import { Footer } from './components/Footer';
 import { createSampleTransparentFrameDataUrl, getDefaultElementSet } from './utils/birthdayCanvas';
 import { generateApprovalToken, calculateTokenExpirationDays, buildApprovalUrl, extractApprovalTokenFromLocation } from './utils/token';
@@ -47,6 +48,7 @@ import {
   syncBirthdayMessageToSupabase, deleteBirthdayMessageFromSupabase,
   syncBirthdayPersonToSupabase, deleteBirthdayPersonFromSupabase,
   syncBirthdayAuditLogToSupabase, syncAllBirthdaysToSupabase,
+  syncBirthdayInviteToSupabase, revokeBirthdayInviteInSupabase, fetchBirthdayInvitesFromSupabase,
   BirthdaySyncResult
 } from './lib/supabase';
 import {
@@ -93,11 +95,12 @@ const defaultEmptyClient: ClientProject = {
 
 const getClientLinkContext = () => {
   if (typeof window === 'undefined') {
-    return { isClientLinkAccess: false, urlClientId: '', urlSmId: '', urlToken: '' };
+    return { isClientLinkAccess: false, urlClientId: '', urlSmId: '', urlToken: '', urlBdayInviteToken: '' };
   }
   const params = new URLSearchParams(window.location.search);
   const muralMatch = window.location.pathname.match(/^\/mural\/([^/?#]+)/i);
   const postMatch = window.location.pathname.match(/^\/p\/([^/?#]+)/i);
+  const bdayInviteMatch = window.location.pathname.match(/^\/convite-aniversario\/([^/?#]+)/i);
   const urlClientId =
     (muralMatch?.[1] ? decodeURIComponent(muralMatch[1]).trim() : '') ||
     (params.get('client')?.trim() || '');
@@ -106,8 +109,11 @@ const getClientLinkContext = () => {
     (postMatch?.[1] ? decodeURIComponent(postMatch[1]).trim() : '') ||
     (params.get('token')?.trim() || '') ||
     (params.get('approvalToken')?.trim() || '');
+  const urlBdayInviteToken =
+    (bdayInviteMatch?.[1] ? decodeURIComponent(bdayInviteMatch[1]).trim() : '') ||
+    (params.get('bdayInvite')?.trim() || '');
   const isClientLinkAccess = Boolean(urlClientId || urlToken);
-  return { isClientLinkAccess, urlClientId, urlSmId, urlToken };
+  return { isClientLinkAccess, urlClientId, urlSmId, urlToken, urlBdayInviteToken };
 };
 
 const WORKSPACE_LOCAL_STORAGE_KEYS = [
@@ -127,6 +133,7 @@ const WORKSPACE_LOCAL_STORAGE_KEYS = [
   'social_saas_bday_messages',
   'social_saas_bday_people',
   'social_saas_bday_audit',
+  'social_saas_bday_invites',
   'social_saas_active_sm_id'
 ];
 
@@ -135,7 +142,8 @@ const BIRTHDAY_IDB_KEYS = [
   'social_saas_bday_groups',
   'social_saas_bday_messages',
   'social_saas_bday_people',
-  'social_saas_bday_audit'
+  'social_saas_bday_audit',
+  'social_saas_bday_invites'
 ];
 
 function clearWorkspaceLocalStorage() {
@@ -180,6 +188,7 @@ export default function App() {
   const [birthdayMessages, setBirthdayMessages] = useState<BirthdayMessage[]>([]);
   const [birthdayPeople, setBirthdayPeople] = useState<BirthdayPerson[]>([]);
   const [birthdayAuditLogs, setBirthdayAuditLogs] = useState<BirthdayAuditLog[]>([]);
+  const [birthdayInvites, setBirthdayInvites] = useState<BirthdayInvite[]>([]);
   const [birthdayClientSessions, setBirthdayClientSessions] = useState<Record<string, BirthdayClientAuthSession>>(() => {
     try {
       const saved = sessionStorage.getItem('social_saas_bday_client_sessions');
@@ -239,11 +248,13 @@ export default function App() {
       const lsMsg = readArr<BirthdayMessage>('social_saas_bday_messages');
       const lsPpl = readArr<BirthdayPerson>('social_saas_bday_people');
       const lsAudit = readArr<BirthdayAuditLog>('social_saas_bday_audit');
+      const lsInvites = readArr<BirthdayInvite>('social_saas_bday_invites');
       if (lsBg.length > 0) setBirthdayBackgrounds(lsBg);
       if (lsGrp.length > 0) setBirthdayGroups(lsGrp);
       if (lsMsg.length > 0) setBirthdayMessages(lsMsg);
       if (lsPpl.length > 0) setBirthdayPeople(lsPpl);
       if (lsAudit.length > 0) setBirthdayAuditLogs(lsAudit);
+      if (lsInvites.length > 0) setBirthdayInvites(lsInvites);
 
       // Também hidrata do IndexedDB (suporta fotos em alta resolução além do limite de 5MB do localStorage)
       Promise.all([
@@ -251,14 +262,16 @@ export default function App() {
         readIndexedDbArray<BirthdayGroup>('social_saas_bday_groups'),
         readIndexedDbArray<BirthdayMessage>('social_saas_bday_messages'),
         readIndexedDbArray<BirthdayPerson>('social_saas_bday_people'),
-        readIndexedDbArray<BirthdayAuditLog>('social_saas_bday_audit')
-      ]).then(([idbBg, idbGrp, idbMsg, idbPpl, idbAudit]) => {
+        readIndexedDbArray<BirthdayAuditLog>('social_saas_bday_audit'),
+        readIndexedDbArray<BirthdayInvite>('social_saas_bday_invites')
+      ]).then(([idbBg, idbGrp, idbMsg, idbPpl, idbAudit, idbInvites]) => {
         if (isRemoteHydratedRef.current) return;
         if (idbBg && idbBg.length > 0) setBirthdayBackgrounds(idbBg);
         if (idbGrp && idbGrp.length > 0) setBirthdayGroups(idbGrp);
         if (idbMsg && idbMsg.length > 0) setBirthdayMessages(idbMsg);
         if (idbPpl && idbPpl.length > 0) setBirthdayPeople(idbPpl);
         if (idbAudit && idbAudit.length > 0) setBirthdayAuditLogs(idbAudit);
+        if (idbInvites && idbInvites.length > 0) setBirthdayInvites(idbInvites);
       }).catch(() => {});
 
       const savedFee = localStorage.getItem('social_saas_fee_per_post');
@@ -272,7 +285,7 @@ export default function App() {
 
   // Verifica sessão existente no Supabase Auth ao abrir a rota raiz (/)
   React.useEffect(() => {
-    if (isClientLinkAccess) {
+    if (isClientLinkAccess || initialClientLink.urlBdayInviteToken) {
       setAuthChecking(false);
       return;
     }
@@ -352,6 +365,7 @@ export default function App() {
         setBirthdayMessages([]);
         setBirthdayPeople([]);
         setBirthdayAuditLogs([]);
+        setBirthdayInvites([]);
       } else if (event === 'SIGNED_IN' && session?.user && mounted) {
         cleanAuthCallbackUrl();
         const sessionUser = session.user;
@@ -426,6 +440,7 @@ export default function App() {
     setBirthdayMessages([]);
     setBirthdayPeople([]);
     setBirthdayAuditLogs([]);
+    setBirthdayInvites([]);
     setSelectedClientId('');
     setActiveSocialMediaId('');
     setActiveTab('posts');
@@ -433,7 +448,7 @@ export default function App() {
 
   // Carrega dados remotos SOMENTE se autenticado OU se for um link público delimitado (/p/:token ou /mural/:id)
   const loadRemoteData = React.useCallback(async () => {
-    if (!isClientLinkAccess && !authUser) {
+    if (initialClientLink.urlBdayInviteToken || (!isClientLinkAccess && !authUser)) {
       return;
     }
 
@@ -526,11 +541,13 @@ export default function App() {
         fetchedInspirations,
         fetchedReceipts,
         fetchedBirthdays,
+        fetchedBirthdayInvites,
         idbBdayBg,
         idbBdayGrp,
         idbBdayMsg,
         idbBdayPpl,
-        idbBdayAudit
+        idbBdayAudit,
+        idbBdayInvites
       ] = await Promise.all([
         fetchSharedServerState(serverAuthToken),
         sbReady ? fetchClientsFromSupabase() : Promise.resolve(null),
@@ -551,11 +568,13 @@ export default function App() {
               missingTables: [] as string[],
               errors: [] as string[]
             }),
+        sbReady ? fetchBirthdayInvitesFromSupabase() : Promise.resolve({ invites: null, missingTable: false }),
         readIndexedDbArray<BirthdayBackground>('social_saas_bday_backgrounds'),
         readIndexedDbArray<BirthdayGroup>('social_saas_bday_groups'),
         readIndexedDbArray<BirthdayMessage>('social_saas_bday_messages'),
         readIndexedDbArray<BirthdayPerson>('social_saas_bday_people'),
-        readIndexedDbArray<BirthdayAuditLog>('social_saas_bday_audit')
+        readIndexedDbArray<BirthdayAuditLog>('social_saas_bday_audit'),
+        readIndexedDbArray<BirthdayInvite>('social_saas_bday_invites')
       ]);
 
       if (fetchedTasksRes?.missingTable) {
@@ -659,7 +678,10 @@ export default function App() {
         setBirthdayDbStatus(prev => ({
           ...prev,
           checked: true,
-          missingTables: fetchedBirthdays.missingTables || [],
+          missingTables: [
+            ...(fetchedBirthdays.missingTables || []),
+            ...(fetchedBirthdayInvites?.missingTable ? ['birthday_invites'] : [])
+          ],
           lastError: fetchedBirthdays.errors && fetchedBirthdays.errors.length > 0 ? fetchedBirthdays.errors[0] : null,
           isSyncing: false
         }));
@@ -717,6 +739,13 @@ export default function App() {
           idbBdayAudit
         );
         if (resolvedAudit) setBirthdayAuditLogs(resolvedAudit);
+
+        const resolvedInvites = mergeById(
+          fetchedBirthdayInvites?.invites,
+          serverState?.birthdayInvites,
+          idbBdayInvites
+        );
+        if (resolvedInvites) setBirthdayInvites(resolvedInvites);
 
         // Reenvia automaticamente ao Supabase registros locais que ainda não existem no banco
         if (
@@ -893,6 +922,13 @@ export default function App() {
     try { localStorage.setItem('social_saas_bday_audit', JSON.stringify(birthdayAuditLogs)); } catch {}
     if (authUser) saveSharedServerStatePatch({ birthdayAuditLogs }, serverAuthToken);
   }, [birthdayAuditLogs, authUser, isClientLinkAccess, serverAuthToken]);
+
+  React.useEffect(() => {
+    if ((!authUser && !isClientLinkAccess) || !isRemoteHydratedRef.current) return;
+    void writeIndexedDbArray('social_saas_bday_invites', birthdayInvites);
+    try { localStorage.setItem('social_saas_bday_invites', JSON.stringify(birthdayInvites)); } catch {}
+    if (authUser) saveSharedServerStatePatch({ birthdayInvites }, serverAuthToken);
+  }, [birthdayInvites, authUser, isClientLinkAccess, serverAuthToken]);
 
   React.useEffect(() => {
     try { sessionStorage.setItem('social_saas_bday_client_sessions', JSON.stringify(birthdayClientSessions)); } catch {}
@@ -1364,6 +1400,7 @@ export default function App() {
   const clientBdayMessages = scopedClientId ? birthdayMessages.filter(m => m.clientProjectId === scopedClientId) : [];
   const clientBdayPeople = scopedClientId ? birthdayPeople.filter(p => p.clientProjectId === scopedClientId) : [];
   const clientBdayAuditLogs = scopedClientId ? birthdayAuditLogs.filter(a => a.clientProjectId === scopedClientId) : [];
+  const clientBdayInvites = scopedClientId ? birthdayInvites.filter(i => i.clientProjectId === scopedClientId) : [];
 
   // Handlers
   const handleUpdatePostStatus = (postId: string, newStatus: PostStatus) => {
@@ -2112,6 +2149,11 @@ export default function App() {
     }));
   };
 
+  // Link de uso único para convidado preencher seu próprio Card de Aniversariante (?bdayInvite=<token>)
+  if (initialClientLink.urlBdayInviteToken) {
+    return <BirthdayInviteGuestView token={initialClientLink.urlBdayInviteToken} />;
+  }
+
   // Bloqueio obrigatório de acesso na URL inicial (/) até que o usuário faça login
   if (!isClientLinkAccess && authChecking) {
     return (
@@ -2541,9 +2583,20 @@ export default function App() {
               messages={clientBdayMessages}
               people={clientBdayPeople}
               auditLogs={clientBdayAuditLogs}
+              invites={clientBdayInvites}
               clientSession={birthdayClientSessions[selectedClient.id] || null}
               dbStatus={birthdayDbStatus}
               onRetryDbSync={handleRetryBirthdayDbSync}
+              onCreateInvite={(inv) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayInvites(prev => [inv, ...prev]);
+                void syncBirthdayItemWithAutoRetry('birthday_invites', inv.clientProjectId, () => syncBirthdayInviteToSupabase(inv));
+              }}
+              onRevokeInvite={(inviteId) => {
+                lastLocalBirthdayMutationRef.current = Date.now();
+                setBirthdayInvites(prev => prev.map(item => (item.id === inviteId ? { ...item, status: 'revogado' } : item)));
+                if (hasSupabaseCredentials()) void revokeBirthdayInviteInSupabase(inviteId);
+              }}
               onBirthdayActivity={() => {
                 lastLocalBirthdayMutationRef.current = Date.now();
               }}
